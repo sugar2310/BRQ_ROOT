@@ -118,8 +118,15 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 boolean ok = ensureShizuku();
                 if (ok) {
-                    line("Shizuku v" + ShizukuShell.version()
+                    line("Shizuku 服务端 API v" + ShizukuShell.version()
                             + "  binder=OK  授权=OK  preV11=" + ShizukuShell.preV11());
+                    line("特权后端：" + ShizukuShell.backend()
+                            + "   （这是服务端 API 版本，不是手机上 Shizuku App 的 13.6.0）");
+                    if (ShizukuShell.uid() == 0) {
+                        line("[WARN] 当前是 ROOT 后端。V5b3 的 LD_PRELOAD 起点要求 "
+                                + "u:r:shell:s0；请用【ADB / 无线调试】方式启动 Shizuku，"
+                                + "否则 ①提权可能过不去。");
+                    }
                     ShizukuShell.Result r = ShizukuShell.run(Actions.PROBE, 30000);
                     line(r.text());
                     line(Actions.verdict(r.out));
