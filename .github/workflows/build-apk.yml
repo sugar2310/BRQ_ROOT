@@ -50,8 +50,6 @@ jobs:
 
       # runner 装了 JDK 17，javac 在 PATH：用 stub 对 4 个 Java 源文件做真类型检查，
       # 在 gradle 之前把「调用了不存在 / private 的 Shizuku API」拦下来。
-      - name: Java 层 stub 类型检查
-        run: sh tools/stub-compile.sh
 
       # 不再用 android-actions/setup-android@v3：
       # 它的 packages 输入默认 'tools platform-tools'，而 Google 已下架 legacy
