@@ -8,6 +8,7 @@ import android.util.Log;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.Callable;
@@ -24,7 +25,10 @@ import rikka.shizuku.Shizuku;
  *
  * 为什么必须用 Shizuku：V5b3 的 LD_PRELOAD 起点要求 u:r:shell:s0，三方 App 是
  * untrusted_app 域，直接跑 exploit 过不去。Shizuku 以 adb/无线调试起的 shell
- * 身份提供 newProcess()，正好把 App 补成「有 shell 域的执行后端」。
+ * 身份提供进程执行通道，正好把 App 补成「有 shell 域的执行后端」。
+ * 13.1.5 起 newProcess 为 private，这里用反射调用 App 自己 dex 里的该方法。
+ * 手机上的 Shizuku App 13.6.0 是【服务端】，与编译用的 Maven 库 13.1.5 是两套
+ * 编号；服务端对旧 client 有兼容层，13.6.0 仍实现 newProcess 的 binder 事务。
  *
  * 三个设计点：
  *  1) 脚本和二进制【不落 App 私有目录】——经 Shizuku 进程 stdin 写到
@@ -78,12 +82,28 @@ public final class ShizukuShell {
     }
 
     public static int version() {
+        // 注意：这是【服务端 API 协议版本】（常见值 13），不是 Shizuku App 的
+        // 显示版本（如 13.6.0.r1086）。两者是两套编号，不要拿它比大小。
         try { return Shizuku.getVersion(); }
         catch (Throwable t) { return -1; }
     }
 
+    /** 特权来源：0=root 后端，2000=shell/ADB 后端，其它/异常=-1。 */
+    public static int uid() {
+        try { return Shizuku.getUid(); }
+        catch (Throwable t) { return -1; }
+    }
+
+    public static String backend() {
+        int u = uid();
+        if (u == 0)    return "ROOT (uid=0)";
+        if (u == 2000) return "ADB/SHELL (uid=2000)";
+        return "未知 (uid=" + u + ")";
+    }
+
     public static boolean granted() {
-        try { return Shizuku.checkPermission(REQ_CODE) == PackageManager.PERMISSION_GRANTED; }
+        // Shizuku API 13.x 没有 checkPermission(int)；公开的是无参 checkSelfPermission()。
+        try { return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED; }
         catch (Throwable t) { return false; }
     }
 
@@ -102,6 +122,27 @@ public final class ShizukuShell {
 
     // ---------- 执行 ----------
 
+    /**
+     * Shizuku API 13.1.5 把 newProcess(String[],String[],String) 收成 private
+     * （官方建议迁 UserService）。但该 class 在 App 自己的 dex 里，反射私有成员
+     * 不受 Android hidden-API 限制；返回类型仍是 Process 子类，可直接当 Process 用。
+     * 这样无需新增 AIDL 依赖、无需降级、无需改写整个执行层。
+     */
+    private static Process openProcess(String[] cmd, String[] env, String dir) throws Exception {
+        Method m = Shizuku.class.getDeclaredMethod("newProcess",
+                String[].class, String[].class, String.class);
+        m.setAccessible(true);
+        Process p = (Process) m.invoke(null, new Object[]{cmd, env, dir});
+        // 服务端可能因授权状态 / 版本回归而返回 null；不显式拦会变成 NPE，
+        // 日志里只看得到空输出，极难定位。
+        if (p == null) {
+            throw new IllegalStateException(
+                    "Shizuku 服务端返回 null remote process（newProcess 未启动命令）"
+                    + "；请重启 Shizuku 服务并重新授权本应用");
+        }
+        return p;
+    }
+
     public static Result run(String cmd, long timeoutMs) {
         return run(cmd, null, timeoutMs);
     }
@@ -112,7 +153,7 @@ public final class ShizukuShell {
         ExecutorService ex = Executors.newFixedThreadPool(3);
         Process p = null;
         try {
-            p = Shizuku.newProcess(new String[]{"/system/bin/sh", "-c", cmd}, null, WORKDIR);
+            p = openProcess(new String[]{"/system/bin/sh", "-c", cmd}, null, WORKDIR);
             final Process fp = p;
 
             if (stdin != null) {
@@ -158,7 +199,7 @@ public final class ShizukuShell {
         Result r = new Result();
         Process p = null;
         try {
-            p = Shizuku.newProcess(
+            p = openProcess(
                     new String[]{"/system/bin/sh", "-c", "cat > '" + path + "'"},
                     null, WORKDIR);
             OutputStream os = p.getOutputStream();
