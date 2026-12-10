@@ -1,0 +1,154 @@
+#!/bin/sh
+# BRQ-AN00 模块清理：先拿回 root，再删 /data/adb/modules 下的模块目录
+# 放 /sdcard/Download/brq_delmods.txt（.txt 无 x 位，用 sh 读，绕开 noexec）
+#
+# 用法（整条一行，别按回车拆成两行）：
+#   sh /sdcard/Download/brq_delmods.txt                 # 拿 root + 删【全部】模块目录
+#   sh /sdcard/Download/brq_delmods.txt list             # 只读列出，不删
+#   sh /sdcard/Download/brq_delmods.txt only A B         # 只删指定 id
+#   sh /sdcard/Download/brq_delmods.txt scene_swap_controller   # 简写，等价 only
+#   sh /sdcard/Download/brq_delmods.txt disable A B      # 可逆禁用（排查检测报项用）
+#   sh /sdcard/Download/brq_delmods.txt undo             # 撤销所有 disable
+#
+# 红线：已有 root 时本脚本不会跑 go；删完别单独跑 check/go；别硬重启；别删 poison。
+
+BASE=/sdcard/Download
+V5C=$BASE/brq_v5c.txt
+HU=/dev/.hagisk_dev/hu
+RUN=/data/local/tmp/brq_delmods_run.sh
+LOG=/data/local/tmp/brq_delmods.log
+MIRROR=$BASE/brq_logs/brq_delmods.log
+
+mkdir -p "$BASE/brq_logs" 2>/dev/null
+
+have_root() { "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; }
+
+MODE=${1:-all}
+[ $# -gt 0 ] && shift
+TARGETS="$*"
+
+# 未识别的子命令一律按 only 处理（不会误删全部）
+case "$MODE" in
+  all|list|only|disable|undo) ;;
+  *) TARGETS="$MODE${TARGETS:+ $TARGETS}"; MODE=only ;;
+esac
+
+# 模块 id 逐词校验，挡住路径穿越；空格仅作多模块分隔符
+set -f
+for w in $TARGETS; do
+  case "$w" in
+    *[!A-Za-z0-9_.-]*|*/*) echo "[FAIL] 模块名含非法字符: $w"; exit 1 ;;
+  esac
+done
+
+main() {
+  echo "==== BRQ 模块清理 ===="
+  date
+  echo "MODE=$MODE  TARGETS=${TARGETS:-(全部)}"
+
+  if have_root; then
+    echo "[OK] 已有 root（hu 可用），跳过提权 —— 不碰 keeper"
+  else
+    if [ -f "$HU" ]; then
+      echo "[WARN] hu 文件在但 id 非 root（relay 半死）；go 会清残留，可能杀 keeper"
+    fi
+    echo "== 未检测到 root，启动 V5c 单链提权 =="
+    echo "   CFI_CLEAN_RETRIES=1：避开 run32 双链 + 孤儿 exp64 child"
+    if [ ! -f "$V5C" ] && [ -f "$BASE/brq_v5b3.txt" ]; then
+      V5C=$BASE/brq_v5b3.txt
+      echo "[i] V5c 不在，回退 V5b3（run22 基线）"
+    fi
+    if [ ! -f "$V5C" ]; then
+      echo "[FAIL] 缺 $V5C / brq_v5b3.txt；无法提权，本次不删任何东西"
+      return 1
+    fi
+    CFI_CLEAN_RETRIES=1 sh "$V5C" go
+    sleep 2
+    if ! have_root; then
+      echo "[FAIL] 提权未成功（rc!=0 或 hu 未部署），本次不删任何东西"
+      echo "       看 /sdcard/Download/brq_logs/runN.log，换 boot 再试"
+      return 1
+    fi
+    echo "[OK] root 已就绪，hu 已部署"
+  fi
+
+  # 生成 root 侧脚本：模块列表硬编码进文件，不靠 hu 传参（BRQ hu V3 无 -f）
+  {
+    echo '#!/system/bin/sh'
+    echo 'M=/data/adb/modules'
+    echo 'U=/data/adb/modules_update'
+    echo 'echo "== BEFORE modules =="; ls -A "$M" 2>/dev/null'
+    echo 'echo "== BEFORE modules_update =="; ls -A "$U" 2>/dev/null'
+
+    case "$MODE" in
+      list)
+        echo 'echo "== disable 标记 =="'
+        echo 'for p in "$M"/*/disable; do [ -f "$p" ] && echo "OFF ${p%/disable}"; done'
+        echo 'echo "(只读，未删除)"'
+        ;;
+      undo)
+        echo 'n=0'
+        echo 'for p in "$M"/*/disable; do [ -f "$p" ] || continue; rm -f "$p" && echo "ON  $p" && n=$((n+1)); done'
+        echo 'echo "REENABLED=$n"'
+        ;;
+      disable)
+        if [ -z "$TARGETS" ]; then
+          echo 'echo "[FAIL] disable 需要指定模块 id"'
+        else
+          echo 'n=0'
+          printf 'for d in %s; do\n' "$TARGETS"
+          echo '  if [ -d "$M/$d" ]; then touch "$M/$d/disable" && echo "OFF $d" && n=$((n+1)); else echo "MISS $d"; fi'
+          echo 'done'
+          echo 'echo "DISABLED=$n"'
+        fi
+        ;;
+      only)
+        if [ -z "$TARGETS" ]; then
+          echo 'echo "[FAIL] only 需要指定模块 id"'
+        else
+          echo 'n=0'
+          printf 'for d in %s; do\n' "$TARGETS"
+          echo '  rm -rf "$M/$d" "$U/$d" && echo "DEL $d" && n=$((n+1))'
+          echo 'done'
+          echo 'echo "DELETED=$n"'
+        fi
+        ;;
+      all)
+        echo 'n=0'
+        echo 'for p in "$M"/* "$U"/*; do'
+        echo '  [ -e "$p" ] || continue'
+        echo '  b=${p##*/}'
+        echo '  case "$b" in .|..|magisk|lspd|ksud|post-fs-data.d|service.d) echo "SKIP $p"; continue;; esac'
+        echo '  rm -rf "$p" && echo "DEL  $p" && n=$((n+1))'
+        echo 'done'
+        echo 'echo "DELETED=$n"'
+        ;;
+      *)
+        echo 'echo "[FAIL] 未识别 MODE"'
+        ;;
+    esac
+
+    echo 'echo "== AFTER modules =="; ls -A "$M" 2>/dev/null'
+    echo 'echo "== AFTER modules_update =="; ls -A "$U" 2>/dev/null'
+    echo 'if [ -d /debug_ramdisk/.magisk/live ]; then echo "MAGISK_LIVE=1 -> 删完跑 sh brq_apply.txt 生效"; else echo "MAGISK_LIVE=0 -> 下次冷启动自然干净"; fi'
+    echo 'echo "== 保护项（未动）=="; echo "/data/adb/magisk /data/adb/lspd /data/local/tmp/run*.log poison"'
+  } > "$RUN" 2>/dev/null
+
+  if [ ! -s "$RUN" ]; then
+    echo "[FAIL] 生成 root 侧脚本失败（/data/local/tmp 不可写？）"
+    return 1
+  fi
+  chmod 644 "$RUN" 2>/dev/null
+
+  echo "== 以 root 执行 =="
+  "$HU" sh "$RUN"
+  rc=$?
+  echo "hu_rc=$rc"
+  [ $rc -eq 0 ] || echo "[WARN] hu 返回非 0，以 AFTER 清单为准"
+  echo "==== 完 ===="
+}
+
+main 2>&1 | tee "$LOG"
+cp "$LOG" "$MIRROR" 2>/dev/null
+echo "日志: $LOG"
+echo "镜像: $MIRROR"

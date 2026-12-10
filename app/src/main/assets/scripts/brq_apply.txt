@@ -1,0 +1,198 @@
+#!/system/bin/sh
+# =====================================================================
+# BRQ-AN00 · 已装 Magisk 模块【一键生效】
+#
+#   sh /sdcard/Download/brq_apply.txt          # 一键生效
+#   sh /sdcard/Download/brq_apply.txt status   # 只读体检，不碰 zygote
+#
+# 和 brq_mod.txt 的区别：
+#   · brq_mod.txt  = 刷【新的】模块 zip（官方模块安装接口 + up）
+#   · brq_apply.txt = 模块【已经在 /data/adb/modules 里】，只让它们生效
+#                     → up【不带任何 zip】，[5/7] 打印「没有指定模块，跳过」
+#                     不重装、不覆盖、不删模块；纯粹重建引擎 + 合并待生效项
+#
+# 为什么必须是完整 up，而不是 soft / finish / full：
+#   真机实测：那三个只以客户端身份调 --post-fs-data / --service，
+#   magiskd PID 不变（一直 22222），modules_update 永不合并，
+#   zygisk 引擎永不重建。只有 device.sh up 走
+#   [1/7] magisk --stop → [2/7] 重挂 tmpfs → 全新 magiskd
+#   → [4/7] 预置 zygisk → [6/7] post-fs-data 合并 + zygote 重启
+#   才能让 ZN 重新扫描并注入 / LD 模块生效。
+#
+# ★ 路线保持：先读 settings zygisk，生成 device-apply.sh 只改 [4/7]
+#   的预置值。ZN 路线(0) 不会被强行切成内置(1)，原 device.sh 一字不动。
+# =====================================================================
+D=/sdcard/Download
+HU=/dev/.hagisk_dev/hu
+M=/debug_ramdisk/magisk
+RDIR=/data/local/tmp/magisk-adb
+DEV=$RDIR/magisk-43499-device.sh
+LOG=/data/local/tmp/brq_apply.log
+UPLOG=/data/local/tmp/brq_apply_up.log
+PRE=/data/local/tmp/brq_apply_pre.sh
+W=/data/local/tmp/brq_apply_run.sh
+
+out() { echo "$*" | tee -a "$LOG"; }
+sync_now() { sync 2>/dev/null; }
+: > "$LOG"
+: > "$UPLOG"
+out "==== 已装模块一键生效  $(date) ===="
+
+# ---------------------------------------------------------------- 前置
+[ -x "$HU" ] || { out "[FAIL] 找不到 hu —— live root 已丢（硬重启过？先跑 brq_root_magisk.txt）"; sync_now; exit 1; }
+"$HU" -c id 2>/dev/null | grep -q 'uid=0(root)' || {
+  out "[FAIL] hu 拿不到 uid=0 —— 先跑 sh $D/brq_root_magisk.txt"; sync_now; exit 1; }
+[ -x "$M" ] && [ -d /debug_ramdisk/.magisk ] && [ -e /debug_ramdisk/.magisk/live ] || {
+  out "[FAIL] Magisk 不是 live 安装 —— 先跑 sh $D/brq_magisk.txt up"; sync_now; exit 1; }
+[ -f "$DEV" ] || { out "[FAIL] 缺 $DEV —— 先跑 sh $D/brq_magisk.txt prepare"; sync_now; exit 1; }
+command -v pidof >/dev/null 2>&1 && [ -n "$(pidof magiskd 2>/dev/null)" ] || {
+  out "[FAIL] magiskd 不在 —— 先跑 sh $D/brq_magisk.txt up"; sync_now; exit 1; }
+ok_pre=1
+
+# ---------------------------------------------------------------- 只读体检
+cat > "$PRE" <<'PREEOF'
+#!/system/bin/sh
+M=/debug_ramdisk/magisk
+echo "==== 只读体检 $(date) ===="
+echo "-- Magisk --"; $M -v 2>&1
+echo "-- settings zygisk --"; $M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- magiskd pid --"; pidof magiskd 2>/dev/null || echo "(无)"
+echo "-- /data/adb/modules（已装/已生效）--"; ls /data/adb/modules/ 2>&1
+echo "-- /data/adb/modules_update（待生效）--"; ls /data/adb/modules_update/ 2>&1
+echo "-- 进程 --"
+for p in magiskd zygiskd64 lspd; do
+  v=$(pidof "$p" 2>/dev/null); [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo "-- ps 全表（ZN 真实进程名 / companion）--"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd|zygote' | grep -v grep | head -40
+echo "-- 模块 disable 标记 --"
+for m in /data/adb/modules/*; do
+  [ -d "$m" ] || continue
+  echo "  ${m##*/} : $([ -e "$m/disable" ] && echo 禁用 || echo 启用)"
+done
+echo "-- LSPosed 管理器包 --"
+pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -5
+echo "LSP_MANAGER_PKG=$(pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -1)"
+echo "-- kernel uptime --"; cut -d' ' -f1 /proc/uptime
+echo "==== 体检完 ===="
+PREEOF
+chmod 755 "$PRE" 2>/dev/null
+
+if [ "${1:-}" = "status" ]; then
+  out "---- 只读体检（不碰 zygote）----"
+  "$HU" sh "$PRE" 2>&1 | tee -a "$LOG"
+  out ""
+  out "判读："
+  out "  · modules_update 存在且非空 → 有待生效项，跑 sh $0 一键合并"
+  out "  · ps 全表有 zn-zygisk-companion64 zygisk_lsposed + lspd → ZN 注入正常"
+  out "  · 模块状态『启用』= 已生效；『禁用』= 模块自己关了，去管理器打开"
+  out "  · LSPosed 管理器仍提示未激活且 LSP_MANAGER_PKG 为空 → sh brq_lsp.txt install"
+  out "  ⛔ 别跑 soft / finish / full（不重建 magiskd，已实证无效）"
+  sync_now; exit 0
+fi
+
+out "---- 生效前状态 ----"
+"$HU" sh "$PRE" 2>&1 | tee -a "$LOG" | tail -30
+out ""
+
+# ---------------------------------------------------------------- relay 侧执行
+cat > "$W" <<'RUNEOF'
+#!/system/bin/sh
+# 追加写，别截断外层已经写好的体检输出
+exec >> /data/local/tmp/brq_apply_up.log 2>&1
+RDIR=/data/local/tmp/magisk-adb
+DEV=$RDIR/magisk-43499-device.sh
+M=/debug_ramdisk/magisk
+
+echo ""
+echo "==== 一键生效：device.sh up（无 zip）  $(date) ===="
+echo "uptime before : $(cut -d' ' -f1 /proc/uptime)"
+echo "magiskd before: $(pidof magiskd 2>/dev/null)"
+
+# 1) 读当前 zygisk 路线
+_zv=$($M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>/dev/null \
+      | sed -n 's/.*value=//p' | head -1)
+case "$_zv" in 0|1) ;; *) _zv=1 ;; esac
+_other=$(( 1 - _zv ))
+echo "当前 zygisk=$_zv  ($([ "$_zv" = 0 ] && echo 'Zygisk Next 路线' || echo '内置 Zygisk 路线'))"
+
+# 2) 生成 device-apply.sh：只改 [4/7] 预置值，原 device.sh 一字不动
+sed -e "s/VALUES('zygisk',1)/VALUES('zygisk',$_zv)/g" \
+    -e "s/zygisk 已预置为 1/zygisk 已预置为 $_zv（保留当前路线）/g" \
+    "$DEV" > "$RDIR/device-apply.sh"
+chmod 755 "$RDIR/device-apply.sh" 2>/dev/null
+_c_keep=$(grep -c "VALUES('zygisk',$_zv)" "$RDIR/device-apply.sh")
+_c_bad=$(grep -c "VALUES('zygisk',$_other)" "$RDIR/device-apply.sh")
+echo "device-apply.sh 校验: 写$_zv=$_c_keep 写$_other=$_c_bad"
+if [ "$_c_keep" -lt 1 ] || [ "$_c_bad" -ne 0 ]; then
+  echo "[FAIL] 补丁校验失败，未执行 up（原 device.sh 未改动）"
+  exit 3
+fi
+
+# 3) 完整 up，【不带 zip】→ [5/7] 打印「没有指定模块，跳过」
+#    [1/7] 停 zygote+重建 magiskd / [4/7] 按路线写 / [6/7] 合并+重启 zygote
+echo ""
+echo "-- device-apply.sh up（无参数）--"
+sh "$RDIR/device-apply.sh" up 2>&1
+echo ""
+echo "magiskd after : $(pidof magiskd 2>/dev/null)"
+echo "uptime after  : $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+
+# 4) 验证
+echo ""
+echo "-- settings zygisk（应仍为 $_zv）--"
+$M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- modules（应仍是原来那几个，没被重装/覆盖）--"; ls /data/adb/modules/ 2>&1
+echo "-- modules_update（存在则应已消失/清空）--";   ls /data/adb/modules_update/ 2>&1
+echo "-- 进程 --"
+for p in magiskd zygiskd64 lspd; do
+  v=$(pidof "$p" 2>/dev/null); [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo "-- ps 全表（ZN companion / lspd）--"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd' | grep -v grep | head -40
+echo "-- 模块 disable 标记 --"
+for m in /data/adb/modules/*; do
+  [ -d "$m" ] || continue
+  echo "  ${m##*/} : $([ -e "$m/disable" ] && echo 禁用 || echo 启用)"
+done
+echo "-- root 自检 --"; $M -v 2>&1; su -c id 2>&1 || true
+echo "LSP_MANAGER_PKG=$(pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -1)"
+echo "==== 生效完 ===="
+RUNEOF
+chmod 755 "$W" 2>/dev/null
+
+out "★ 下面执行完整 up：会停 zygote + 重建 magiskd ★"
+out "★ 终端 App 被杀 / 屏黑一下 / 输出断掉 = 正常，不是死机 ★"
+out "★ 等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+out "★ 脚本跑在 relay 侧，日志落 $UPLOG ★"
+out ""
+"$HU" sh "$W" 2>&1 | tee -a "$LOG" | tail -25
+sync_now
+
+# ---------------------------------------------------------------- 判据（不误报）
+out ""
+out "---- 重开 App 后核对 ----"
+out "  cat $UPLOG"
+out "  sh $0 status"
+out ""
+out "  ✓ magiskd PID 变了           → 引擎真的重建了"
+out "  ✓ settings zygisk 值没变     → ZN / 内置路线没被切换"
+out "  ✓ modules 还是原来那几个     → 没被重装、没被覆盖"
+out "  ✓ modules_update 消失或为空  → 待生效项已合并"
+out "  ✓ ps 有 zn-zygisk-companion64 zygisk_lsposed + lspd → ZN 注入 + LSPosed 后台"
+out "  ✓ uptime 递增                → 没硬重启，keeper 还在"
+out ""
+out "  只有这两件才需要额外一步："
+out "  · LSP_MANAGER_PKG 为空 / 管理器仍提示未激活 → sh $D/brq_lsp.txt install"
+out "  · 模块卡片显示『禁用』                      → 去 Magisk 管理器把开关打开"
+out ""
+out "  ⛔ 别跑 soft / finish / full（不重建 magiskd，已实证无效）"
+out "  ⛔ 别跑 zn / fix（会删/改模块，当前只是要生效）"
+out "  ⛔ 别点 Magisk『重新安装』（写 boot 分区，BL 锁 + AVB green）"
+out "  ⛔ 别手拨设置里的内置 Zygisk 开关（ZN 路线会和它抢注入）"
+out "  ⛔ 别启用 {ZN Magisk Compat}；别硬重启；check/go 别碰（清 keeper）"
+out "  ⛔ 命令整条一行，别把 sh 和路径拆成两行（上次 126 就是这个）"
+out ""
+out "日志: $LOG   /   $UPLOG"
+sync_now
+exit 0

@@ -1,0 +1,254 @@
+#!/system/bin/sh
+# =====================================================================
+# brq_magisk.txt —— Magisk 31.1 live 激活（BRQ-AN00，手机本地，无电脑/无 adb）
+#
+# 前提（必须）：run14 的 live root 还在、keeper 未死、没重启过。
+#   校验: /dev/.hagisk_dev/hu -c id   → uid=0(root)
+#
+# 用法:
+#   sh brq_magisk.txt probe     ⓪ 纯只读体检：看清文件到底在哪、缺什么
+#   sh brq_magisk.txt prepare   ① 部署文件（不碰 zygote，安全）
+#   sh brq_magisk.txt up        ② 激活 Magisk（会 stop/start zygote）
+#   sh brq_magisk.txt status    ③ 重开终端 App 后查结果
+#   sh brq_magisk.txt grant     ④ 给 shell(uid 2000) 授权 su
+#   sh brq_magisk.txt apk       ⑤ 装 Magisk 管理器 APK
+#   sh brq_magisk.txt soft      ⑥ 软重启（模块生效；日志落 /data/local/tmp/soft_reboot.log）
+#
+# ★ 最重要的一条认知 ★
+#   device.sh 的 [1/7] 会执行 `stop`（停 zygote + system_server），
+#   [6/7] 再 `start`。手机本地「运行命令」App 本身是 zygote 的子进程，
+#   所以 ② 跑到一半 App 会被杀：屏幕可能黑一下 / 回桌面 / 输出断掉。
+#   这不是死机！relay 是独立的常驻 root 进程（已 setsid + SIGHUP_IGN），
+#   它 fork 出来的 sh 会把脚本跑完，且脚本 trap ensure_zygote 保证
+#   zygote 一定会被重新拉起。
+#   → 遇到这个现象：等 30~60 秒，重新打开终端 App，跑 status。
+#   → 绝对不要长按电源强制重启！那会把 live root / Magisk 全部清零。
+#
+# hu 协议坑（BRQ 内嵌 hu 是 V3 原件）：
+#   -c 只取 argv[2]；没有 -f 分支；其余参数被拼成一条命令交给 relay。
+#   所以一律用「拼接形式」hu sh <脚本> / hu <二进制> <参数>。
+# =====================================================================
+
+HU=/dev/.hagisk_dev/hu
+DIR=/data/local/tmp/magisk-adb
+APK=/data/local/tmp/Magisk-31.1.apk
+DEV=$DIR/magisk-43499-device.sh
+# zip 候选（客户端常自动加 .txt；unzip 按 magic 解，不看扩展名）
+ZIPS="/sdcard/Download/BRQ-Magisk-live.zip
+/sdcard/Download/BRQ-Magisk-live.zip.txt
+/sdcard/Download/BRQ-Magisk-live/BRQ-Magisk-live.zip
+/sdcard/Download/BRQ-Magisk-live/BRQ-Magisk-live.zip.txt
+/sdcard/Download/brq_magisk/BRQ-Magisk-live.zip
+/sdcard/Download/brq_magisk/BRQ-Magisk-live.zip.txt"
+# ZArchiver / MT管理器 预解压目录候选（必须自己含 assets/）
+SDS="/sdcard/Download/magisk-adb
+/sdcard/Download/BRQ-Magisk-live/magisk-adb
+/sdcard/Download/brq_magisk/magisk-adb"
+
+say() { printf '%s\n' "$*"; }
+ok()  { say "[OK] $*"; }
+bad() { say "[FAIL] $*"; exit 1; }
+
+need_root() {
+  [ -x "$HU" ] || bad "找不到 $HU —— live root 已丢（重启过？）需重跑 go"
+  _id=$("$HU" -c id 2>/dev/null)
+  case "$_id" in uid=0*) ok "relay: $_id" ;; *) bad "hu 没拿到 root: ${_id:-空}" ;; esac
+}
+
+# 纯只读体检：把「文件到底在哪、缺什么」一次打清楚
+do_probe() {
+  say "==== ⓪ 体检（不写任何文件、不碰 zygote）===="
+  [ -x "$HU" ] && say "hu      : $("$HU" -c id 2>/dev/null)" || say "hu      : 不存在（live root 已丢）"
+  say "DIR     : $DIR"
+  if [ -d "$DIR" ]; then
+    say "DIR 顶层: $(ls "$DIR" 2>/dev/null | tr '\n' ' ')"
+    say "assets  : $(ls "$DIR/assets/" 2>/dev/null | tr '\n' ' ')"
+  else
+    say "DIR     : 不存在"
+  fi
+  say "---- zip 候选 ----"
+  for z in $ZIPS; do
+    [ -f "$z" ] || continue
+    _n=$(unzip -l "$z" 2>/dev/null | grep -c 'magisk-adb/assets/' || true)
+    say "  有 $z  (assets 条目=$_n)"
+  done
+  say "---- 预解压目录候选 ----"
+  for d in $SDS; do
+    [ -d "$d" ] || continue
+    say "  有 $d  (assets: $(ls "$d/assets/" 2>/dev/null | wc -l) 个)"
+  done
+  say "---- /data/local/tmp 下可能套了一层的 magisk-adb ----"
+  for d in /data/local/tmp/*/magisk-adb; do
+    [ -d "$d" ] || continue
+    say "  有 $d  (assets: $(ls "$d/assets/" 2>/dev/null | wc -l) 个)"
+  done
+  say "判读：assets 条目=0 或 0 个 → 那是【漏 assets 的旧包】，必须换正确包"
+  return 0
+}
+
+# 四项齐全才算部署完成
+_complete() {
+  [ -f "$DEV" ] && [ -f "$DIR/assets/util_functions.sh" ] && \
+    [ -f "$DIR/magisk" ] && [ -f "$DIR/busybox" ]
+}
+
+# 失败时把真实目录树打出来，不再让人盲试
+_show_tree() {
+  say "---- 实际 $DIR ----"
+  ls -l "$DIR" 2>/dev/null | head -20
+  say "---- 实际 $DIR/assets ----"
+  ls -l "$DIR/assets" 2>/dev/null | head -12
+  say "判读：这里没有 util_functions.sh = 你手上的是【漏 assets 的旧包】。"
+  say "      换正确包（含 6 个 assets/*.sh）后重跑 prepare 即可。"
+}
+
+do_prepare() {
+  say "==== ① 部署 Magisk 文件（不碰 zygote）===="
+  if _complete; then
+    ok "已部署完整，跳过解压"; do_chmod; return 0
+  fi
+
+  # 不完整 → 清掉旧残留。旧包 / 套一层目录会一直污染，不清就永远 FAIL
+  if [ -d "$DIR" ]; then
+    say "[i] 现有 $DIR 不完整，清理后重新部署（只删这个目录，不碰 root）"
+    rm -rf "$DIR" 2>/dev/null
+  fi
+  mkdir -p "$DIR" || bad "无法创建 $DIR"
+  _done=0
+
+  # 路线 A：任一候选 zip 直接解到 /data/local/tmp（顶层即 magisk-adb/）
+  if command -v unzip >/dev/null 2>&1; then
+    for z in $ZIPS; do
+      [ -f "$z" ] || continue
+      say "[i] 解压: $z"
+      ( cd /data/local/tmp && unzip -o "$z" >/dev/null 2>&1 )
+      if [ -f "$DIR/assets/util_functions.sh" ]; then _done=1; break; fi
+    done
+  fi
+
+  # 路线 B：ZArchiver / MT管理器 预解压目录（只认含 assets 的）
+  if [ "$_done" = 0 ]; then
+    for d in $SDS; do
+      [ -f "$d/assets/util_functions.sh" ] || continue
+      say "[i] 拷贝: $d"
+      cp -a "$d/." "$DIR/" 2>/dev/null && _done=1 && break
+    done
+  fi
+
+  # 路线 C：ZArchiver 解压时多套了一层目录，从 /data/local/tmp/*/magisk-adb 兜底
+  if [ "$_done" = 0 ]; then
+    for d in /data/local/tmp/*/magisk-adb; do
+      [ -f "$d/assets/util_functions.sh" ] || continue
+      say "[i] 套层兜底: $d"
+      cp -a "$d/." "$DIR/" 2>/dev/null && _done=1 && break
+    done
+  fi
+
+  # APK 多候选（装管理器用）
+  for a in /data/local/tmp/Magisk-31.1.apk \
+           /sdcard/Download/Magisk-31.1.apk \
+           /sdcard/Download/BRQ-Magisk-live/Magisk-31.1.apk \
+           /sdcard/Download/brq_magisk/Magisk-31.1.apk; do
+    [ -f "$a" ] || continue
+    [ "$a" = "$APK" ] || cp -f "$a" "$APK" 2>/dev/null
+    break
+  done
+
+  if ! _complete; then
+    say ""
+    say "[FAIL] 部署后仍不完整"
+    _show_tree
+    exit 1
+  fi
+  ok "文件齐全（assets/ 在，device.sh:196 不会 die）"
+  do_chmod
+}
+
+do_chmod() {
+  for f in busybox magisk magisk32 magiskboot magiskinit magiskpolicy \
+           magisk-43499-device.sh grant.sh soft-reboot.sh; do
+    [ -f "$DIR/$f" ] && chmod 755 "$DIR/$f" 2>/dev/null
+  done
+  ok "可执行位已补（zip 不存 Unix 权限，必须补）"
+}
+
+do_up() {
+  need_root
+  do_prepare
+  say ""
+  say "★★ 下一条命令会停 zygote：终端 App 可能被杀、输出可能断掉 ★★"
+  say "★★ 这不是死机。等 30~60 秒重开 App 跑 status，别强制重启！★★"
+  say ""
+  say "==== ② 激活 Magisk 31.1 live（[1/7]~[7/7]，约 30~60 秒）===="
+  "$HU" sh "$DEV" up 2>&1
+  say ""
+  say "若上面输出不全，重开终端 App 后跑: sh $0 status"
+}
+
+do_status() {
+  need_root
+  say "==== ③ Magisk 状态 ===="
+  "$HU" sh "$DEV" status 2>&1
+  say "---- 版本 / su ----"
+  "$HU" /debug_ramdisk/magisk -v 2>&1
+  "$HU" /debug_ramdisk/su -c id 2>&1
+  say "期望: 31.1:MAGISK:R / magiskd 运行中 / uid=0(root)"
+}
+
+do_grant() {
+  need_root
+  say "==== ④ 授权 shell(uid 2000) ===="
+  "$HU" sh "$DIR/grant.sh" 2000 2>&1
+  say "授权写入完成（policies policy=2 Allow）；管理器里应能看到 shell 已授权"
+  return 0
+}
+
+do_apk() {
+  need_root
+  say "==== ⑤ 装 Magisk 管理器 APK ===="
+  _a="$APK"
+  [ -f "$_a" ] || _a=/sdcard/Download/Magisk-31.1.apk
+  [ -f "$_a" ] || bad "找不到 Magisk-31.1.apk"
+  say "先探活 package 服务（zygote 刚重启可能还没就绪）..."
+  "$HU" pm list packages -f 2>&1 | head -1
+  say "安装中..."
+  "$HU" pm install -r "$_a" 2>&1
+  say "看到 Success 即完成；若报 Can not find service / package，多为 zygote 刚重启服务未就绪，等 10 秒重跑本命令"
+  return 0
+}
+
+do_soft() {
+  need_root
+  say "==== ⑥ 软重启（只重启框架，内核不动）===="
+  say "★ 会停 zygote → 终端 App 被杀、屏幕可能黑一下、输出断掉 ★"
+  say "★ 这不是死机。等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+  say "★ 判据: /proc/uptime 持续递增；归零 = 真重启 = live root 全丢 ★"
+
+  # 终端 App 会被杀，hu 回传的输出没人收 → 在 relay 侧把日志落盘。
+  # 重开 App 后 cat 这个文件就能看到完整判据和模块挂载结果。
+  W=/data/local/tmp/soft_reboot_run.sh
+  LOG=/data/local/tmp/soft_reboot.log
+  cat > "$W" <<'EOF'
+#!/system/bin/sh
+sh /data/local/tmp/magisk-adb/soft-reboot.sh > /data/local/tmp/soft_reboot.log 2>&1
+EOF
+  chmod 755 "$W" 2>/dev/null
+  : > "$LOG" 2>/dev/null || true
+  ok "日志将落在 $LOG（重开 App 后 cat 它）"
+  "$HU" sh "$W" 2>&1
+  say ""
+  say "若上面输出断掉属正常。重开终端 App 后："
+  say "   cat /data/local/tmp/soft_reboot.log"
+  say "   sh $0 status"
+}
+
+case "${1:-}" in
+  probe)   do_probe ;;
+  prepare) do_prepare ;;
+  up)      do_up ;;
+  status)  do_status ;;
+  grant)   do_grant ;;
+  apk)     do_apk ;;
+  soft)    do_soft ;;
+  *) say "用法: sh brq_magisk.txt [probe|prepare|up|status|grant|apk|soft]"; exit 2 ;;
+esac

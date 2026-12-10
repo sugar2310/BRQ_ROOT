@@ -1,0 +1,180 @@
+#!/bin/sh
+# BRQ-AN00：V5c 提权成功后【抢在自动重启前】删除 /data 下 swap 自曝文件
+#
+# 目标（硬编码白名单，只这两个，不递归、不接受用户传路径）：
+#   /data/swap_config.conf      ← Eros / brq_hide.txt 报过的自曝点
+#   /data/swapfile              ← scene_swap_controller / scene_systemless 常建
+#
+# 和常规清理脚本的区别：删除用的 root 侧脚本在【提权之前】就预生成好，
+# go 一返回 rc=0 立刻 hu sh 执行，中间零交互、零生成开销 —— 专为
+# 「提权成功没一会就自动重启」这个窗口准备。
+#
+# 用法（整条一行，别按回车拆成两行）：
+#   sh /sdcard/Download/brq_swappurge.txt            # 提权(如需) + 删两个文件
+#   sh /sdcard/Download/brq_swappurge.txt scan       # 只读扫描 /data 顶层 swap*（已有 root 时）
+#   sh /sdcard/Download/brq_swappurge.txt dry        # 纯预演，不提权不删
+#   sh /sdcard/Download/brq_swappurge.txt status     # 只读看两个目标在不在
+#
+# 红线：已有 root 时绝不重跑 go（do_check 会 kill cve43499-hold = keeper）；
+#       别硬重启、poison 别手动删、别单独跑 check/go。
+#
+# 如实说明：删文件【不能阻止自动重启】；本脚本强制 CFI_CLEAN_RETRIES=1 单链
+# （run14/run22 稳过 7 小时的形态），这才是针对重启的那一刀。
+# 另：scene 模块在下次 post-fs-data 可能重建这两个文件，根治要禁用模块。
+
+BASE=/sdcard/Download
+V5C=$BASE/brq_v5c.txt
+HU=/dev/.hagisk_dev/hu
+RUN=/data/local/tmp/brq_swappurge_run.sh
+TMPLOG=/data/local/tmp/brq_swappurge.log
+MIRROR=$BASE/brq_logs/brq_swappurge.log
+GOLOG=$BASE/brq_logs/brq_swappurge_go.log
+
+mkdir -p "$BASE/brq_logs" 2>/dev/null
+
+MODE=${1:-purge}
+case "$MODE" in purge|scan|dry|status) ;; *) echo "[FAIL] 未知参数: $MODE（只认 purge/scan/dry/status）"; exit 1;; esac
+
+have_root() { "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; }
+
+# ---------- 只读预演 ----------
+do_dry() {
+  echo "==== BRQ swap 清理 · 预演（不提权、不删）===="
+  date
+  echo "提权方式：CFI_CLEAN_RETRIES=1 sh $V5C go（V5c 单链，缺则回退 V5b3）"
+  echo "将删除（rm -f，仅普通文件，目录不删）："
+  echo "  /data/swap_config.conf"
+  echo "  /data/swapfile"
+  echo "同时只读扫描：/data 顶层所有 swap* 条目、/proc/swaps"
+  echo "不触碰：/data/adb/*、/data/local/tmp/run*.log、poison、模块目录"
+  echo "==== 预演完，什么都没改 ===="
+}
+
+# ---------- 生成 root 侧脚本（必须在提权之前落盘）----------
+# $1 = 1 执行删除；0 只扫描/看状态
+build_run() {
+  DEL=$1
+  {
+    echo '#!/system/bin/sh'
+    echo "echo SWAPPURGE_TS=\$(date '+%H:%M:%S')"
+    echo 'F1=/data/swap_config.conf'
+    echo 'F2=/data/swapfile'
+    echo 'echo "== BEFORE 两个目标 =="'
+    echo 'for f in "$F1" "$F2"; do'
+    echo '  if [ -e "$f" ]; then echo "  EXISTS $f"; ls -l "$f" 2>/dev/null; else echo "  ABSENT $f"; fi'
+    echo 'done'
+    echo 'echo "== SCAN /data 顶层 swap* （只读）=="'
+    echo "ls -la /data 2>/dev/null | grep -i swap | head -40 || echo '  (无匹配)'"
+    echo 'echo "== /proc/swaps（看 swapfile 是否被内核占用）=="'
+    echo "grep -i swap /proc/swaps 2>/dev/null || echo '  (无 swap 条目)'"
+
+    if [ "$DEL" = 1 ]; then
+      echo 'echo "== DELETE =="'
+      echo 'n=0'
+      echo 'for f in "$F1" "$F2"; do'
+      echo '  [ -e "$f" ] || { echo "  SKIP(absent) $f"; continue; }'
+      echo '  if [ -d "$f" ]; then echo "  WARN $f 是目录，本脚本只删文件，跳过"; continue; fi'
+      echo '  rm -f "$f" 2>/dev/null'
+      echo '  if [ -e "$f" ]; then echo "  FAIL $f 仍存在（被占用/只读？）"; else echo "  DEL  $f"; n=$((n+1)); fi'
+      echo 'done'
+      echo 'echo "DELETED=$n"'
+      echo 'echo "== AFTER 两个目标 =="'
+      echo 'for f in "$F1" "$F2"; do'
+      echo '  if [ -e "$f" ]; then echo "  STILL $f"; else echo "  GONE  $f"; fi'
+      echo 'done'
+      echo 'echo "== 占用提示 =="'
+      echo 'if grep -qi swapfile /proc/swaps 2>/dev/null; then'
+      echo '  echo "  NOTE /proc/swaps 仍含 swapfile：路径已删，内核 inode 重启后释放；检测项已消失"'
+      echo 'else'
+      echo '  echo "  无 swapfile 占用"'
+      echo 'fi'
+      echo 'echo "== 未触碰 =="'
+      echo 'echo "  /data/adb/*  /data/local/tmp/run*.log  poison  /data/adb/modules"'
+      echo 'echo PURGE_DONE=1'
+      # 删除后立刻 sync，保证 rm 元数据在自动重启前落盘，避免回滚复活
+      echo 'sync 2>/dev/null'
+      echo 'echo SYNCED=1'
+    else
+      echo 'echo SCAN_ONLY=1（未删除任何东西）'
+    fi
+  } > "$RUN" 2>/dev/null
+  [ -s "$RUN" ] || return 1
+  chmod 0644 "$RUN" 2>/dev/null
+  return 0
+}
+
+# ---------- 主流程 ----------
+main() {
+  echo "==== BRQ swap 清理 · MODE=$MODE ===="
+  date
+  echo "TARGET: /data/swap_config.conf  /data/swapfile"
+
+  case "$MODE" in
+    dry) do_dry; return 0 ;;
+  esac
+
+  # status 是只读；scan 在无 root 时也要能看，故二者都按需走提权
+  if [ "$MODE" = status ]; then DEL=0; else DEL=1; fi
+  [ "$MODE" = scan ] && DEL=0
+
+  # ★ 先落盘 root 侧脚本，go 一成功就能零延迟执行
+  if ! build_run "$DEL"; then
+    echo "[FAIL] 预生成 $RUN 失败（/data/local/tmp 不可写？），本次不提权"
+    return 1
+  fi
+  echo "[OK] root 侧脚本已预生成（提权前），DEL=$DEL"
+
+  if have_root; then
+    echo "[OK] 已有 root（hu 可用），跳过提权 —— 不碰 keeper"
+  else
+    echo "== 未检测到 root，启动 V5c 单链提权 =="
+    echo "   CFI_CLEAN_RETRIES=1：避开 run32 双链 + 孤儿 exp64 child"
+    if [ ! -f "$V5C" ] && [ -f "$BASE/brq_v5b3.txt" ]; then
+      V5C=$BASE/brq_v5b3.txt
+      echo "[i] V5c 不在，回退 V5b3（run22 基线）"
+    fi
+    if [ ! -f "$V5C" ]; then
+      echo "[FAIL] 缺 $V5C / brq_v5b3.txt；无法提权，本次不删任何东西"
+      return 1
+    fi
+    CFI_CLEAN_RETRIES=1 sh "$V5C" go > "$GOLOG" 2>&1
+    gorc=$?
+    echo "go_rc=$gorc  go日志=$GOLOG"
+    tail -12 "$GOLOG" 2>/dev/null
+    if [ "$gorc" -ne 0 ] && ! grep -q 'EXPLOIT END rc=0' "$GOLOG" 2>/dev/null; then
+      echo "[FAIL] 提权未成功，本次不删任何东西（看 $GOLOG）"
+      return 1
+    fi
+    i=0
+    while [ $i -lt 3 ] && ! have_root; do sleep 1; i=$((i+1)); done
+    if ! have_root; then
+      echo "[FAIL] root 窗口已失（可能已自动重启），本次未删成"
+      echo "       别慌：文件在 /data 上不会自己长回来，重跑本脚本即可"
+      return 1
+    fi
+    echo "[OK] root 已就绪 —— 立刻执行"
+  fi
+
+  # ★ 零延迟：直接执行预生成脚本
+  "$HU" sh "$RUN"
+  rc=$?
+  echo "hu_rc=$rc"
+  if [ "$rc" -eq 0 ]; then echo "[OK] 执行完成"; else echo "[WARN] hu 返回非 0，以 GONE / PURGE_DONE 为准"; fi
+
+  echo
+  echo "== 说明 =="
+  echo "  • 目标只是【文件】，不是模块；scene_swap_controller / scene_systemless"
+  echo "    在下次 post-fs-data 可能重建。要根治："
+  echo "      sh $BASE/brq_delmods.txt disable scene_swap_controller scene_systemless"
+  echo "    再 sh $BASE/brq_apply.txt 生效（或干脆别再 up）"
+  echo "  • 删完重测 Eros 的 /data/swap_config.conf 报项应消失"
+  echo "  • 删文件【不阻止自动重启】；若单链仍重启，跑 sh $V5C rescue 捞 pstore"
+  echo "  • 幂等：重跑显示 DELETED=0 / ABSENT 属正常"
+  echo "==== 完 ===="
+}
+
+# 主日志直接落 sdcard（重启后仍能读），再镜像一份到 tmp
+main 2>&1 | tee "$MIRROR"
+cp "$MIRROR" "$TMPLOG" 2>/dev/null
+echo "日志: $MIRROR"
+echo "镜像: $TMPLOG"

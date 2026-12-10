@@ -1,0 +1,203 @@
+#!/bin/sh
+# BRQ-AN00：提权成功后【抢在自动重启前】自动删除模块目录
+#
+# 和 brq_delmods.txt 的区别：删除用的 root 侧脚本在【提权之前】就预生成好，
+# go 一返回 rc=0 立刻 hu sh 执行，中间零交互、零 sleep，专为「root 只活几十秒」准备。
+# 不带 Magisk、不启动 magiskd、不挂 overlay，只做一件事：清 /data/adb/modules(+_update)。
+#
+# 用法（整条一行，别按回车拆成两行）：
+#   sh /sdcard/Download/brq_autodel.txt                    # 提权(如需) + 删全部模块
+#   sh /sdcard/Download/brq_autodel.txt only A B           # 只删指定 id
+#   sh /sdcard/Download/brq_autodel.txt A B                # 简写，等价 only
+#   sh /sdcard/Download/brq_autodel.txt dry                # 只预演，不提权不删
+#   sh /sdcard/Download/brq_autodel.txt status             # 只读看剩余
+#
+# 红线：已有 root 时绝不重跑 go（do_check 会 kill cve43499-hold = keeper）；
+#       别硬重启、poison 别手动删、别单独跑 check/go。
+#
+# 如实说明：删模块【不能阻止自动重启】。若重启根因是 V5c 双链遗留的孤儿 exp64
+# child / keeper 覆盖不到前序页，清模块无效；本脚本已强制 CFI_CLEAN_RETRIES=1
+# 走单链（run14/run22 验证过 7 小时的形态），这才是针对重启的那一刀。
+
+BASE=/sdcard/Download
+V5C=$BASE/brq_v5c.txt
+HU=/dev/.hagisk_dev/hu
+RUN=/data/local/tmp/brq_autodel_run.sh
+TMPLOG=/data/local/tmp/brq_autodel.log
+MIRROR=$BASE/brq_logs/brq_autodel.log
+GOLOG=$BASE/brq_logs/brq_autodel_go.log
+
+mkdir -p "$BASE/brq_logs" 2>/dev/null
+
+MODE=${1:-all}
+[ $# -gt 0 ] && shift
+TARGETS="$*"
+case "$MODE" in
+  all|only|dry|status) ;;
+  *) TARGETS="$MODE${TARGETS:+ $TARGETS}"; MODE=only ;;
+esac
+
+# 模块 id 逐词校验，挡住路径穿越；空格仅作多模块分隔符
+set -f
+for w in $TARGETS; do
+  case "$w" in
+    *[!A-Za-z0-9_.-]*|*/*) echo "[FAIL] 模块名含非法字符: $w"; exit 1 ;;
+  esac
+done
+
+have_root() { "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; }
+
+# ---------- 只读预演 ----------
+do_dry() {
+  echo "==== BRQ 抢窗口清理 · 预演（不提权、不删）===="
+  date
+  echo "MODE=$MODE  TARGETS=${TARGETS:-(全部)}"
+  echo "将删除："
+  echo "  /data/adb/modules/*"
+  echo "  /data/adb/modules_update/*"
+  echo "保护不动："
+  echo "  /data/adb/modules/magisk  /data/adb/lspd"
+  echo "  post-fs-data.d  service.d  ksud"
+  echo "提权方式：CFI_CLEAN_RETRIES=1 sh $V5C go（单链）"
+  echo "==== 预演完，什么都没改 ===="
+}
+
+# ---------- 只读状态 ----------
+do_status() {
+  echo "==== BRQ 抢窗口清理 · 状态 ===="
+  date
+  if have_root; then
+    echo "ROOT: 是"
+    printf '%s\n' '#!/system/bin/sh' \
+      'echo "== modules =="; ls -A /data/adb/modules 2>/dev/null' \
+      'echo "== modules_update =="; ls -A /data/adb/modules_update 2>/dev/null' \
+      'echo "== disable =="; for p in /data/adb/modules/*/disable; do [ -f "$p" ] && echo "$p"; done' \
+      > "$RUN" 2>/dev/null
+    "$HU" sh "$RUN"
+  else
+    echo "ROOT: 否（重启后 live 已清；重跑本脚本即会重新提权并清理）"
+  fi
+  echo "==== 状态完（未改动）===="
+}
+
+# ---------- ★ 预生成 root 侧删除脚本（必须在提权之前）----------
+build_run() {
+  {
+    echo '#!/system/bin/sh'
+    echo "echo AUTODEL_TS=\$(date '+%H:%M:%S')"
+    echo 'M=/data/adb/modules'
+    echo 'U=/data/adb/modules_update'
+    echo 'echo "== BEFORE modules =="; ls -A "$M" 2>/dev/null'
+    echo 'echo "== BEFORE modules_update =="; ls -A "$U" 2>/dev/null'
+
+    case "$MODE" in
+      only)
+        echo 'n=0'
+        printf 'for d in %s; do\n' "$TARGETS"
+        echo '  rm -rf "$M/$d" "$U/$d" && echo "DEL $d" && n=$((n+1))'
+        echo 'done'
+        echo 'echo "DELETED=$n"'
+        ;;
+      all)
+        echo 'n=0'
+        echo 'for p in "$M"/* "$U"/*; do'
+        echo '  [ -e "$p" ] || continue'
+        echo '  b=${p##*/}'
+        # 保护项：只跳过名字，不跳过任何用户装过的模块
+        echo '  case "$b" in .|..|magisk|lspd|ksud|post-fs-data.d|service.d) echo "SKIP $p"; continue;; esac'
+        echo '  rm -rf "$p" && echo "DEL  $p" && n=$((n+1))'
+        echo 'done'
+        echo 'echo "DELETED=$n"'
+        ;;
+    esac
+
+    echo 'echo "== AFTER modules =="; ls -A "$M" 2>/dev/null'
+    echo 'echo "== AFTER modules_update =="; ls -A "$U" 2>/dev/null'
+    echo 'echo "== 保护项复核 =="; for k in magisk lspd; do [ -d "$M/$k" ] && echo "KEEP $M/$k"; done'
+    echo 'echo "== 未触碰 =="; echo "/data/local/tmp/run*.log  poison  /data/adb/magisk  /data/adb/lspd"'
+    echo 'echo PURGE_DONE=1'
+  } > "$RUN" 2>/dev/null
+  [ -s "$RUN" ] || return 1
+  chmod 0644 "$RUN" 2>/dev/null
+  return 0
+}
+
+# ---------- 主流程 ----------
+main() {
+  echo "==== BRQ 抢窗口清理 · MODE=$MODE ===="
+  date
+  echo "TARGETS=${TARGETS:-(全部)}"
+
+  case "$MODE" in
+    dry)    do_dry;    return 0 ;;
+    status) do_status; return 0 ;;
+  esac
+
+  # ★ 先落盘删除脚本，go 一成功就能零延迟执行
+  if ! build_run; then
+    echo "[FAIL] 预生成 $RUN 失败（/data/local/tmp 不可写？），本次不提权"
+    return 1
+  fi
+  echo "[OK] 删除脚本已预生成（提权前），go 返回即执行"
+
+  if have_root; then
+    echo "[OK] 已有 root（hu 可用），跳过提权 —— 不碰 keeper"
+  else
+    echo "== 未检测到 root，启动单链提权 =="
+    echo "   CFI_CLEAN_RETRIES=1：避开 run32 双链 + 孤儿 exp64 child"
+    if [ ! -f "$V5C" ] && [ -f "$BASE/brq_v5b3.txt" ]; then
+      V5C=$BASE/brq_v5b3.txt
+      echo "[i] V5c 不在，回退 V5b3（run22 基线）"
+    fi
+    if [ ! -f "$V5C" ]; then
+      echo "[FAIL] 缺 $V5C / brq_v5b3.txt；无法提权，本次不删任何东西"
+      return 1
+    fi
+    # go 输出单独落盘，终端只回显尾部判据，不刷屏拖时间
+    CFI_CLEAN_RETRIES=1 sh "$V5C" go > "$GOLOG" 2>&1
+    gorc=$?
+    echo "go_rc=$gorc  go日志=$GOLOG"
+    tail -12 "$GOLOG" 2>/dev/null
+    if [ "$gorc" -ne 0 ] && ! grep -q 'EXPLOIT END rc=0' "$GOLOG" 2>/dev/null; then
+      echo "[FAIL] 提权未成功，本次不删任何东西（看 $GOLOG）"
+      return 1
+    fi
+    # 极短 race 兜底：go 日志末尾已 hu deploy ok，正常一次即通
+    i=0
+    while [ $i -lt 3 ] && ! have_root; do
+      sleep 1
+      i=$((i+1))
+    done
+    if ! have_root; then
+      echo "[FAIL] root 窗口已失（可能已自动重启），本次未删成"
+      echo "       别慌：模块文件在 /data 上不会丢，重跑本脚本即可"
+      return 1
+    fi
+    echo "[OK] root 已就绪 —— 立刻执行清理"
+  fi
+
+  # ★ 零延迟：直接执行预生成脚本，不再做任何生成/判断
+  "$HU" sh "$RUN"
+  rc=$?
+  echo "hu_rc=$rc"
+  if [ "$rc" -eq 0 ]; then
+    echo "[OK] 清理完成"
+  else
+    echo "[WARN] hu 返回非 0，以 AFTER / PURGE_DONE 为准"
+  fi
+
+  echo
+  echo "== 说明 =="
+  echo "  • 模块已清，下次冷启动 brq_root_magisk.txt / brq_apply.txt 不会带回旧模块"
+  echo "  • 删模块【不阻止自动重启】；本轮已强制单链，若仍重启请跑 rescue 捞 pstore"
+  echo "  • 幂等：重跑显示 DELETED=0 属正常"
+  echo "  • 要恢复：重刷模块 zip；要查检测报项别全删，用 brq_delmods.txt disable"
+  echo "==== 完 ===="
+  sync 2>/dev/null
+}
+
+# 主日志直接落 sdcard（重启后仍能读），再镜像一份到 tmp
+main 2>&1 | tee "$MIRROR"
+cp "$MIRROR" "$TMPLOG" 2>/dev/null
+echo "日志: $MIRROR"
+echo "镜像: $TMPLOG"

@@ -1,0 +1,255 @@
+#!/system/bin/sh
+# =====================================================================
+# BRQ-AN00 · 隐藏环境【暴露面体检 + 显示层纠正】  v3
+#
+#   sh /sdcard/Download/brq_hide.txt            # 默认 = status，纯只读
+#   sh /sdcard/Download/brq_hide.txt status     # 只读体检
+#   sh /sdcard/Download/brq_hide.txt sql        # 只读：settings 全表 + 精确 ps
+#   sh /sdcard/Download/brq_hide.txt enforce    # 撤显示层 mount → getenforce 回 Enforcing
+#   sh /sdcard/Download/brq_hide.txt restore    # 可逆：挂回 Permissive
+#
+# v2 修正（依据 2026-12-04 真机 status 输出）：
+#   1) 显示层判读改为【动态】：已是 Enforcing 时不再无条件催跑 enforce
+#   2) /proc/mounts 里的 selinuxfs /sys/fs/selinux selinuxfs 是【系统原生挂载】，
+#      不算"显示层被改过"；只有 tmpfs/overlay 的 bind 才是我们挂的
+#   3) ps 全表去掉宽泛的 `hu` 关键字（会命中所有 vendor.huawei.* HAL，
+#      把真正要看的 zn-/magiskd/lspd 全挤出 head），改成精确名 + 反过滤
+#   4) uptime 判读中性化：它只反映本次内核启动时长，不证明 keeper 在不在
+#
+# v3 修正（依据 2026-12-04 01:10 / 01:19 两次 sql 实机输出）：
+#   5) STAT 里 `$M --sqlite \"SELECT...\"` 嵌套转义导致命令替换返回空，
+#      出现「settings zygisk : 」空行 —— 改成先算变量再 echo；sql 分支
+#      的 settings 全表本来就是对的，同一份输出上下矛盾纯属显示 bug
+#   6) ps 过滤词里的 `keeper` 命中了 android.hardware.gatekeeper /
+#      gatekeeperd，去掉；改用精确进程名
+#   7) pidof 里的 `zygiskd64` 是 bin/ 下的【文件名】不是进程名，永远 (无)；
+#      改查 zn-daemon，并注明真实名字
+#   8) ④ 补明：本版 CLI 入口是 bin/zygiskd（软链 -> zygiskd64），无 znctl
+#   9) sql 分支不再提示「跑 sql 复核」（它自己就是 sql）
+#
+# ★ 上游三份资料（IonStack-HW / LIO-AL00-Proot / CVE-2026-43499-ALN）
+#   一致确认：DAC + MAC Full Permissive 是【框架设计目标】，不是适配缺陷。
+#   ALN 用浅拷贝（内部 policydb 指针仍共享原策略），LIO/BRQ 用头副本 +
+#   permissive_map 全 1；三者都禁止运行时策略重载（ALN 实机 avtab_destroy
+#   panic，LIO 警告 init SIGSEGV）。因此「行为层全放行」无法靠隐藏模块改成
+#   选择性放行 —— 这是框架级上限，见判读 C 层。
+#
+# ★ 全程不碰 zygote、不重启、不写 settings zygisk、不删/改模块、不装东西。
+#   enforce / restore 只动一个 bind mount，完全可逆。
+# =====================================================================
+D=/sdcard/Download
+HU=/dev/.hagisk_dev/hu
+M=/debug_ramdisk/magisk
+LOG=/data/local/tmp/brq_hide.log
+STAT=/data/local/tmp/brq_hide_stat.sh
+SQL=/data/local/tmp/brq_hide_sql.sh
+SEOF=/data/local/tmp/se_off.sh
+
+out() { echo "$*" | tee -a "$LOG"; }
+sync_now() { sync 2>/dev/null; }
+: > "$LOG"
+out "==== 隐藏环境 · 暴露面体检 v3  $(date) ===="
+out ""
+
+[ -x "$HU" ] || { out "[FAIL] 找不到 hu —— live root 已丢（硬重启过？先跑 brq_root_magisk.txt）"; sync_now; exit 1; }
+"$HU" -c id 2>/dev/null | grep -q 'uid=0(root)' || {
+  out "[FAIL] hu 拿不到 uid=0 —— 先跑 sh $D/brq_root_magisk.txt"; sync_now; exit 1; }
+
+# ---------------------------------------------------------------- 只读体检（relay 侧）
+cat > "$STAT" <<'STATEOF'
+#!/system/bin/sh
+M=/debug_ramdisk/magisk
+echo "==== 暴露面只读清单 $(date) ===="
+echo ""
+echo "-- ① SELinux 显示层（stock user 机应是 Enforcing / 1）--"
+echo "getenforce            : $(getenforce 2>/dev/null)"
+echo "cat enforce           : $(cat /sys/fs/selinux/enforce 2>/dev/null)"
+echo "ro.boot.selinux       : $(getprop ro.boot.selinux 2>/dev/null)"
+echo "-- /sys/fs/selinux 相关挂载 --"
+echo "   ★ selinuxfs /sys/fs/selinux selinuxfs 是系统原生挂载，属正常"
+echo "   ★ 只有 tmpfs / overlay 类型的 bind 才是我们早期挂的显示层"
+grep -E ' /sys/fs/selinux(/| )' /proc/mounts 2>/dev/null || echo "  (无)"
+echo "-- 属性（检测常读）--"
+for p in ro.build.tags ro.build.type ro.debuggable ro.secure; do
+  echo "  $p = $(getprop $p 2>/dev/null)"
+done
+echo ""
+echo "-- ② live 方案固有痕迹（隐藏模块抹不掉，属方案上限）--"
+echo "  /debug_ramdisk/.magisk : $([ -d /debug_ramdisk/.magisk ] && echo 存在 || echo 无)"
+echo "  /debug_ramdisk/.magisk/live : $([ -e /debug_ramdisk/.magisk/live ] && echo 存在 || echo 无)"
+echo "  /data/adb/modules      : $(ls /data/adb/modules/ 2>/dev/null | tr '\n' ' ')"
+echo "  /data/adb/lspd         : $([ -d /data/adb/lspd ] && echo 存在 || echo 无)"
+echo "  /dev/.hagisk_dev/hu    : $([ -x /dev/.hagisk_dev/hu ] && echo 存在 || echo 无)"
+echo "-- 进程表（pidof）--"
+for p in magiskd lspd zn-daemon; do
+  v=$(pidof "$p" 2>/dev/null); [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo "  ★ zygiskd64 是 bin/ 下的【文件名】不是进程名，不再 pidof 它"
+echo "  ★ 下面 ps 只取关键进程：不含宽泛的 hu / keeper（否则 HAL 全命中）"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd|relay|cve43499-hold' \
+  | grep -v 'vendor\.huawei' | head -40
+echo ""
+echo "-- ③ Zygisk 路线 / 模块状态 --"
+echo "  magisk -v : $($M -v 2>/dev/null)"
+ZV=$($M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>/dev/null | tr '\n' ' ')
+echo "  settings zygisk : ${ZV:-（本条 SQL 无返回，以 sql 分支的 settings 全表为准）}"
+echo "  .magisk/zygisk  : $([ -d /debug_ramdisk/.magisk/zygisk ] && echo 存在 || echo 无（ZN 路线正常）)"
+echo "  模块 disable 标记:"
+for m in /data/adb/modules/*; do
+  [ -d "$m" ] || continue
+  echo "    ${m##*/} : $([ -e "$m/disable" ] && echo 禁用 || echo 启用)"
+done
+echo ""
+echo "-- ④ ZN 排除列表接口（只读探测，不执行）--"
+for c in /data/adb/modules/zygisksu/bin/znctl /data/adb/modules/zygisksu/bin/zygiskd \
+         /data/adb/modules/zygisksu/webroot; do
+  echo "  $c : $([ -e "$c" ] && echo 存在 || echo 无)"
+done
+echo "  ★ 本版 CLI 入口是 bin/zygiskd（软链 -> zygiskd64），无 znctl"
+echo "  ★ 优先用 WebUI 配；CLI 子命令随版本变化，别照抄旧文档"
+echo ""
+echo "-- ⑤ 管理器 / 应用列表痕迹 --"
+echo "  Magisk 包 : $(pm list packages 2>/dev/null | grep -i 'com.topjohnwu.magisk' | head -1)"
+echo "  LSPosed 包: $(pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed' | head -1)"
+echo "  root 类包 : $(pm list packages -3 2>/dev/null | grep -iE 'magisk|kernelsu|apatch|lsposed|root|hide|momo|ruru' | head -10 | tr '\n' ' ')"
+echo ""
+echo "uptime: $(cut -d' ' -f1 /proc/uptime)"
+echo "  ↑ 只反映【本次内核】启动时长；与上一份输出对比才有意义"
+echo "  ↑ 保活的判据是『本次 boot 已稳 N 分钟且未自动重启』，不是某个 pidof 名字"
+echo "==== 体检完 ===="
+STATEOF
+chmod 755 "$STAT" 2>/dev/null
+
+# ---------------------------------------------------------------- 只读 SQL / 精确 ps 复核
+cat > "$SQL" <<'SQLEOF'
+#!/system/bin/sh
+M=/debug_ramdisk/magisk
+echo "==== settings 全表（只读）===="
+$M --sqlite "SELECT * FROM settings" 2>&1
+echo ""
+echo "==== zygisk 单键 ===="
+$M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo ""
+echo "==== 精确 ps（过滤 vendor.huawei，看 ZN / companion / 保活）===="
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd|relay|cve43499-hold' \
+  | grep -v 'vendor\.huawei' | head -60
+echo ""
+echo "==== ZN 控制接口实际文件 ===="
+ls -la /data/adb/modules/zygisksu/bin/ 2>&1 | head -25
+echo "-- webroot --"
+ls -la /data/adb/modules/zygisksu/webroot/ 2>&1 | head -20
+echo ""
+echo "==== su / hu 自检 ===="
+su -c id 2>&1 || true
+echo "==== sql 完 ===="
+SQLEOF
+chmod 755 "$SQL" 2>/dev/null
+
+# ---------------------------------------------------------------- 分支
+ACT="${1:-status}"
+# 动态读显示层（普通 shell 侧即可，enforce 分支也这么取）
+_ge=$(getenforce 2>/dev/null)
+_e=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+
+case "$ACT" in
+  status|sql)
+    if [ "$ACT" = "sql" ]; then
+      out "---- settings / ps 只读复核 ----"
+      "$HU" sh "$SQL" 2>&1 | tee -a "$LOG"
+      out ""
+    fi
+    "$HU" sh "$STAT" 2>&1 | tee -a "$LOG"
+    out ""
+    out "---- 显示层判读（动态）----"
+    if [ "$_ge" = "Enforcing" ] || [ "$_e" = "1" ]; then
+      out "  ✅ 已是 Enforcing / $_e，与 stock user 机一致 ——【不用】跑 enforce"
+      out "     （若 /proc/mounts 里只有 selinuxfs 原生行，说明 bind mount 已撤干净）"
+    else
+      out "  ⚠ 当前是 $_ge / $_e —— 跑 sh $0 enforce 撤掉显示层 bind（可逆）"
+    fi
+    out ""
+    out "---- 分层清单 ----"
+    out "  A 能修到 0 的：getenforce、应用列表、管理器包名、Zygisk 模块注入"
+    out "  B 大部分能修的：属性与 mount 痕迹（ZN 排除列表 + 已有隐藏模块）"
+    out "  C 【本方案上限，改不了】：行为层全放行 permissive、/debug_ramdisk tmpfs、"
+    out "    magiskd / hu relay / 保活进程、Play Integrity STRONG / KeyAttestation"
+    out ""
+    out "  按这个顺序，一次只改一项、每改一项用检测器验一次："
+    out "    1) Magisk 设置 → 隐藏 Magisk 应用（com.topjohnwu.magisk 是最直白的暴露）"
+    out "    2) ZN WebUI：目标 App 加排除列表，【展开勾所有子进程】"
+    out "       要保留 LSPosed → 选 just_umount；要最强隐藏 → 选 enforce（二选一）"
+    out "    3) Magisk 设置里【关闭】遵守排除列表 / Enforce DenyList"
+    out "       别让 Magisk 和 ZN 两套列表同时管同一个 App"
+    out "    4) 按 ③ 列出的【实际】模块配置，别再叠第二个隐藏模块"
+    out "    5) LSPosed 管理器若未装 → sh $D/brq_lsp.txt install；HMA 黑名单 + 只勾必要作用域"
+    out "    6) 验收：Momo / Applist Detector / Ruru，改完清目标 App 数据"
+    out ""
+    out "  ⛔ 别装/跑任何会重载 SELinux 策略的模块脚本（含旧版 live policy 工具）"
+    out "     （ALN 资料实机：avtab_destroy panic）"
+    out "  ⛔ 别手拨内置 Zygisk 开关（会和 ZN 抢注入）、别启用 {ZN Magisk Compat}"
+    out "  ⛔ 别点 Magisk『重新安装』、别硬重启、check/go 别碰（清保活进程）"
+    sync_now; exit 0
+    ;;
+
+  enforce)
+    out "---- 撤显示层 bind mount ----"
+    if [ "$_ge" = "Enforcing" ] || [ "$_e" = "1" ]; then
+      out "[OK] 当前已是 Enforcing / $_e，不需要执行（不会做无谓 umount）"
+      "$HU" -c id 2>&1 | tee -a "$LOG"
+      sync_now; exit 0
+    fi
+    out "目的：stock user 机 getenforce = Enforcing。早期为了兼容某些管理器"
+    out "      把它挂成 Permissive，反而成了最直白的 root 自曝。"
+    out "行为层由 hvc3 假 policydb 控制，不依赖 /sys/fs/selinux/enforce 文件。"
+    out ""
+    out "改之前: getenforce=$_ge  cat=$_e"
+    "$HU" umount /sys/fs/selinux/enforce 2>&1 | tee -a "$LOG"
+    sync_now
+    _after=$(getenforce 2>/dev/null)
+    _e2=$(cat /sys/fs/selinux/enforce 2>/dev/null)
+    out "改之后: getenforce=$_after  cat=$_e2"
+    out ""
+    out "-- 必须验证行为层没坏 --"
+    "$HU" -c id 2>&1 | tee -a "$LOG"
+    if "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; then
+      out "[OK] hu 仍 uid=0 → hvc3 行为层没受影响 ✓"
+    else
+      out "[FAIL] hu 拿不到 root → 立刻 sh $0 restore 挂回"
+      sync_now; exit 2
+    fi
+    if [ "$_after" = "Enforcing" ] && [ "$_e2" = "1" ]; then
+      out "[OK] 显示层已与 stock 一致（Enforcing / 1）"
+    else
+      out "[..] 仍显示 $_after / $_e2：可能 mount 在私有 ns 或还有第二层"
+      out "     跑 sh $0 status 看 /proc/mounts"
+    fi
+    out "复核：sh $0 status"
+    out "可逆：sh $0 restore（调 se_off.sh 挂回 Permissive）"
+    sync_now; exit 0
+    ;;
+
+  restore)
+    out "---- 挂回显示层 Permissive（可逆操作）----"
+    if [ -f "$SEOF" ]; then
+      "$HU" sh "$SEOF" 2>&1 | tee -a "$LOG"
+    else
+      out "  $SEOF 不在，用 sh $D/brq_v5b3.txt postroot（已修成 hu sh）生成并执行"
+      if [ -f "$D/brq_v5b3.txt" ]; then
+        sh "$D/brq_v5b3.txt" postroot 2>&1 | tee -a "$LOG" | tail -20
+      else
+        out "[FAIL] 两个都没有，无法挂回"; sync_now; exit 2
+      fi
+    fi
+    sync_now
+    out "现在: getenforce=$(getenforce 2>/dev/null)  cat=$(cat /sys/fs/selinux/enforce 2>/dev/null)"
+    "$HU" -c id 2>&1 | tee -a "$LOG"
+    out "（这只是显示层；行为层一直都是全放行）"
+    sync_now; exit 0
+    ;;
+
+  *)
+    out "[FAIL] 未知参数: $ACT"
+    out "可用: status（默认） | sql | enforce | restore"
+    sync_now; exit 2
+    ;;
+esac

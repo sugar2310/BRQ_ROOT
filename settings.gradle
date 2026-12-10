@@ -1,0 +1,2 @@
+rootProject.name = 'BRQ-RootAssist-Shizuku'
+include ':app'

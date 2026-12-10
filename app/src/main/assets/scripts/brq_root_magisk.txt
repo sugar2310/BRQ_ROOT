@@ -1,0 +1,160 @@
+#!/system/bin/sh
+# =====================================================================
+# BRQ-AN00 · 一键【提权 + Magisk live】
+#
+#   sh /sdcard/Download/brq_root_magisk.txt          # 一键
+#   sh /sdcard/Download/brq_root_magisk.txt status   # 只读状态
+#
+# 只做到 Magisk 起来为止。Zygisk / LSPosed 不在这里：
+#   · 连 Zygisk 一起恢复 → sh brq_oneclick.sh（已兼容内置 / ZN 两条路线）
+#   · 装模块            → sh brq_mod.txt
+#   · LSPosed 管理器    → sh brq_lsp.txt install
+#
+# ★ 首次内核提权必须在「运行命令」类 App 以 shell 域执行 ★
+#   三方 App 是 untrusted_app，LD_PRELOAD 起点过不去。
+#
+# ★ 已 live root 时【绝不】重跑 go ★
+#   brq_v5b3.txt 的 do_check 会清掉匹配 cve43499-hold 的进程，
+#   那正是 stability keeper。杀了就回到 run9 的 20 秒自动重启。
+# =====================================================================
+D=/sdcard/Download
+LOG=/data/local/tmp/brq_root_magisk.log
+HU=/dev/.hagisk_dev/hu
+V5=$D/V5/cve-2026-43499
+V5SHA=4f637f884625c563676e77fd7d71d4e97e25a86f979f675f3cd5cba5c8ea6f8f
+ROOTER=$D/brq_v5b3.txt
+MAGS=$D/brq_magisk.txt
+ZIP=$D/BRQ-Magisk-live.zip
+W=/data/local/tmp/brq_root_magisk_up.sh
+ULOG=/data/local/tmp/brq_root_magisk_up.log
+
+out() { echo "$*" | tee -a "$LOG"; }
+ok()  { out "[OK]   $*"; }
+bad() { out "[FAIL] $*"; }
+sync_now() { sync 2>/dev/null; }
+
+: > "$LOG"
+out "==== 一键提权 + Magisk  $(date) ===="
+out ""
+
+# ---------------------------------------------------------------- 载荷自检
+out "---- 0) 载荷自检 ----"
+_missing=0
+for f in "$ROOTER" "$MAGS" "$V5" "$ZIP"; do
+  if [ -f "$f" ]; then ok "有 $f"
+  else bad "缺 $f"; _missing=1; fi
+done
+[ "$_missing" = 1 ] && { out "把 App 工程 assets 里的四个文件放到 $D 再跑"; sync_now; exit 2; }
+_sha=$(toybox sha256sum "$V5" 2>/dev/null | cut -d' ' -f1)
+[ -z "$_sha" ] && _sha=$(sha256sum "$V5" 2>/dev/null | cut -d' ' -f1)
+if [ "$_sha" = "$V5SHA" ]; then ok "V5b 二进制 sha 正确"
+else bad "V5b sha 不符（$_sha），可能拿了旧包 / fix2 / V4A2"; sync_now; exit 2; fi
+out ""
+
+live_root() {
+  [ -x "$HU" ] || return 1
+  "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)' || return 1
+  return 0
+}
+magisk_ready() {
+  [ -x /debug_ramdisk/magisk ] || return 1
+  /debug_ramdisk/magisk -v 2>/dev/null | grep -q '31.1' || return 1
+  [ -n "$(pidof magiskd 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------- status
+if [ "${1:-}" = "status" ]; then
+  out "---- 只读状态 ----"
+  if live_root; then ok "live root : uid=0"; else bad "live root : 不在（硬重启过？）"; fi
+  if magisk_ready; then
+    ok "Magisk : $(/debug_ramdisk/magisk -v 2>/dev/null)  magiskd=$(pidof magiskd 2>/dev/null)"
+    /debug_ramdisk/magisk --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1 | tee -a "$LOG"
+  else
+    bad "Magisk : 未 live"
+  fi
+  out "uptime : $(cut -d' ' -f1 /proc/uptime)"
+  out "keeper : $(pidof cve43499-hold 2>/dev/null || echo '(无)')"
+  sync_now; exit 0
+fi
+
+# ---------------------------------------------------------------- 1) 提权
+out "---- 1) 内核提权 ----"
+if live_root; then
+  ok "已 live root → 【跳过提权】（绝不重跑 go，保护 keeper）"
+else
+  out "未 root，调 brq_v5b3.txt go（内部自动 check，EXPLOIT_ATTEMPTS=1）"
+  out "★ 20~40 秒正常；黑屏就长按电源 10~15 秒，跨 boot 重试，别原地重跑 ★"
+  sh "$ROOTER" go 2>&1 | tee -a "$LOG" | tail -40
+  sync_now
+  if ! live_root; then
+    bad "go 之后仍无 uid=0 —— 多半是 CFI step=4 概率性 miss（30~50%）"
+    out "   · 看 /data/local/tmp/runN.log 末尾"
+    out "   · 黑屏/死机 → 长按电源强制重启 → 重跑本脚本（不用改代码）"
+    out "   · 别调大 EXPLOIT_ATTEMPTS、别同 boot 重跑、别刷分区"
+    sync_now; exit 2
+  fi
+  ok "提权成功 uid=0"
+fi
+out ""
+
+# ---------------------------------------------------------------- 2) Magisk
+out "---- 2) Magisk live ----"
+_did_up=0
+if magisk_ready; then
+  ok "Magisk 已 live → 【跳过 up】（避免重复停 zygote）"
+else
+  _did_up=1
+  # up 会停 zygote，终端 App 可能被杀 → 整段丢到 relay 侧，日志落盘
+  cat > "$W" <<'UP'
+#!/system/bin/sh
+exec > /data/local/tmp/brq_root_magisk_up.log 2>&1
+D=/sdcard/Download
+echo "==== Magisk prepare + up  $(date) ===="
+echo "uptime before: $(cut -d' ' -f1 /proc/uptime)"
+echo "-- prepare --"
+sh "$D/brq_magisk.txt" prepare 2>&1
+echo "-- up --"
+sh "$D/brq_magisk.txt" up 2>&1
+echo "uptime after : $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+echo "-- status --"
+sh "$D/brq_magisk.txt" status 2>&1
+echo "==== up done ===="
+UP
+  chmod 755 "$W" 2>/dev/null
+  : > "$ULOG"
+  out "★ up 会停 zygote：终端 App 被杀 / 屏黑一下属正常，不是死机 ★"
+  out "★ 等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+  "$HU" sh "$W" 2>&1 | tee -a "$LOG" | tail -30
+  sync_now
+fi
+out ""
+
+# ---------------------------------------------------------------- 3) 判据
+out "---- 3) 结果 ----"
+_rc=0
+if live_root; then ok "uid=0(root)  [hu -c id]"; else bad "root 丢了"; _rc=1; fi
+if magisk_ready; then
+  ok "Magisk $(/debug_ramdisk/magisk -v 2>/dev/null)  magiskd=$(pidof magiskd 2>/dev/null)"
+  ok "su 自检: $(/debug_ramdisk/su -c id 2>/dev/null || echo '(su 路径略异，用 hu 即可)')"
+elif [ "$_did_up" = 1 ]; then
+  # up 会停 zygote 并重建 magiskd，40~90 秒后才 ready；此刻判 FAIL 是误报
+  out "[..] up 已提交，等 40~90 秒（magiskd 重建 + 框架起来）"
+  out "     终端 App 可能已被杀 → 重开后: sh $0 status"
+  out "     完整过程看: cat $ULOG"
+  out "     ★ 这段等待期间绝对别长按电源强制重启 ★"
+else
+  bad "Magisk 未 live → 重开 App 后 cat $ULOG 看断在哪"; _rc=1
+fi
+out ""
+out "下一步（按需，别一次全跑）："
+out "  · 连 Zygisk/LSPosed 一起恢复 : sh $D/brq_oneclick.sh"
+out "  · 刷模块并生效              : sh $D/brq_mod.txt"
+out "  · LSPosed 管理器            : sh $D/brq_lsp.txt install"
+out ""
+out "⛔ 别点 Magisk『重新安装』（写 boot 分区，BL 锁 + AVB green）"
+out "⛔ 别硬重启（live 全丢）；check/go 别手动单独跑（杀 keeper）"
+out "⛔ 别退终端 App、别杀 cve43499-hold"
+out ""
+out "日志: $LOG   /   $ULOG"
+sync_now
+exit $_rc

@@ -1,0 +1,207 @@
+#!/system/bin/sh
+# =====================================================================
+# BRQ-AN00 · 一键【加载 Magisk 模块】
+#
+#   sh /sdcard/Download/brq_mod.txt                # 列出可用模块 zip
+#   sh /sdcard/Download/brq_mod.txt all            # 安装全部候选并生效
+#   sh /sdcard/Download/brq_mod.txt <某个.zip>     # 只装一个
+#   sh /sdcard/Download/brq_mod.txt status         # 只读看模块状态
+#
+# 机制（为什么不是单纯 soft）：
+#   Magisk 官方 `--install-module` 把 zip 解到 /data/adb/modules_update。
+#   本方案实测：soft / finish / full 都【不重建 magiskd】，modules_update
+#   永不合并（status 里出现 [启用]+[待生效] 两套同名）。只有 device.sh up
+#   这种「magiskd 全新启动 + post-fs-data」才会合并并让 zygisk 重新注入。
+#   device.sh 本身支持 `up <zip...>`，[5/7] 调官方 --install-module，
+#   [6/7] 合并 —— 一步到位，不用手动解压、不会漏 customize.sh。
+#
+# ★ 保留当前 Zygisk 路线：先读 settings zygisk，把 device.sh 复制成
+#   device-mod.sh 并只改 [4/7] 的预置值。ZN 路线(0)不会被强行切成内置(1)。
+# =====================================================================
+D=/sdcard/Download
+LOG=/data/local/tmp/brq_mod.log
+LIST=/data/local/tmp/brq_mod_list.txt
+W=/data/local/tmp/brq_mod_run.sh
+STAT=/data/local/tmp/brq_mod_status.sh
+HU=/dev/.hagisk_dev/hu
+RDIR=/data/local/tmp/magisk-adb
+DEV=$RDIR/magisk-43499-device.sh
+
+out() { echo "$*" | tee -a "$LOG"; }
+sync_now() { sync 2>/dev/null; }
+: > "$LOG"
+out "==== 一键加载 Magisk 模块  $(date) ===="
+
+[ -x "$HU" ] || { out "[FAIL] 找不到 hu —— live root 已丢（硬重启过？先跑 brq_root_magisk.txt）"; sync_now; exit 1; }
+[ -f "$DEV" ] || { out "[FAIL] 缺 $DEV —— 先跑 sh $D/brq_magisk.txt prepare"; sync_now; exit 1; }
+
+# ---------------------------------------------------------------- 扫描
+# 兼容客户端自动给 zip 追加 .txt 后缀；unzip 按 magic 不认扩展名
+UNZIP=unzip
+command -v unzip >/dev/null 2>&1 || UNZIP="$RDIR/busybox unzip"
+
+prop_of() {  # $1=zip → 打印 module.prop 内容（支持一层嵌套目录）
+  _z="$1"
+  _p=$($UNZIP -p "$_z" module.prop 2>/dev/null)
+  if [ -z "$_p" ]; then
+    _e=$($UNZIP -Z1 "$_z" 2>/dev/null | grep -E '(^|/)module\.prop$' | head -1)
+    [ -n "$_e" ] && _p=$($UNZIP -p "$_z" "$_e" 2>/dev/null)
+  fi
+  printf '%s\n' "$_p"
+}
+field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1 | tr -d '\r'; }
+
+# 注意：不能用 _n=$(scan_all)，那样编号行会被命令替换吞掉、终端看不到清单。
+# 用全局变量 _COUNT 回传数量。
+_COUNT=0
+scan_all() {
+  : > "$LIST"
+  _COUNT=0
+  for _z in "$D"/*.zip "$D"/*.ZIP "$D"/*.zip.txt "$D"/*.ZIP.txt; do
+    [ -f "$_z" ] || continue
+    _p=$(prop_of "$_z")
+    [ -n "$_p" ] || continue        # 没 module.prop = 不是模块（Magisk-live.zip 自动跳过）
+    _id=$(field "$_p" id); _nm=$(field "$_p" name); _v=$(field "$_p" version)
+    [ -n "$_id" ] || continue
+    _COUNT=$((_COUNT+1))
+    printf '%2d) %-22s %s  [%s]\n    %s\n' "$_COUNT" "$_id" "${_nm:-?}" "${_v:-?}" "$_z" | tee -a "$LOG"
+    printf '%s\n' "$_z" >> "$LIST"
+  done
+}
+
+ACT="${1:-list}"
+case "$ACT" in
+  list)
+    out "---- /sdcard/Download 下的模块候选 ----"
+    scan_all
+    [ "$_COUNT" = 0 ] && out "（空）把模块 zip 放进 $D 再跑"
+    out ""
+    out "  sh $D/brq_mod.txt all          # 装全部"
+    out "  sh $D/brq_mod.txt <某个.zip>   # 装一个"
+    out "  sh $D/brq_mod.txt status       # 看已装模块"
+    out "  （重复刷同一个模块安全：官方 --install-module 会覆盖 modules_update）"
+    sync_now; exit 0
+    ;;
+  all)
+    out "---- 安装全部候选 ----"
+    scan_all
+    [ "$_COUNT" = 0 ] && { out "[FAIL] 没有候选模块"; sync_now; exit 2; }
+    ;;
+  status)
+    cat > "$STAT" <<'ST'
+#!/system/bin/sh
+M=/debug_ramdisk/magisk
+echo "==== 模块状态 $(date) ===="
+echo "-- settings zygisk --"
+$M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- /data/adb/modules（已生效）--"; ls /data/adb/modules/ 2>&1
+echo "-- /data/adb/modules_update（待生效）--"; ls /data/adb/modules_update/ 2>&1
+echo "-- 进程 --"
+for p in magiskd zygiskd64 lspd zn-zygisk-companion64; do
+  v=$(pidof "$p" 2>/dev/null); [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo "-- ps 全表（ZN 真实进程名）--"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd' | grep -v grep | head -30
+echo "uptime: $(cut -d' ' -f1 /proc/uptime)"
+echo "==== 完 ===="
+ST
+    chmod 755 "$STAT" 2>/dev/null
+    "$HU" sh "$STAT" 2>&1 | tee -a "$LOG"
+    sync_now; exit 0
+    ;;
+  *)
+    # 单个 zip
+    _z="$ACT"
+    [ -f "$_z" ] || { out "[FAIL] 找不到 $_z"; sync_now; exit 2; }
+    _p=$(prop_of "$_z")
+    [ -n "$_p" ] || { out "[FAIL] $_z 里没有 module.prop，不是 Magisk 模块"; sync_now; exit 2; }
+    _id=$(field "$_p" id)
+    [ -n "$_id" ] || { out "[FAIL] module.prop 缺 id="; sync_now; exit 2; }
+    : > "$LIST"; printf '%s\n' "$_z" >> "$LIST"
+    out "选中: $_id  [$(field "$_p" version)]  $_z"
+    ;;
+esac
+
+# ---------------------------------------------------------------- relay 侧安装
+cat > "$W" <<'RUN'
+#!/system/bin/sh
+exec >> /data/local/tmp/brq_mod.log 2>&1
+RDIR=/data/local/tmp/magisk-adb
+DEV=$RDIR/magisk-43499-device.sh
+LIST=/data/local/tmp/brq_mod_list.txt
+M=/debug_ramdisk/magisk
+
+echo ""
+echo "==== 模块安装 $(date) ===="
+echo "uptime before: $(cut -d' ' -f1 /proc/uptime)"
+
+# 1) 读当前 zygisk 路线，别把 ZN(0) 强行切成内置(1)
+_zv=$($M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>/dev/null | sed -n 's/.*value=//p' | head -1)
+case "$_zv" in 0|1) ;; *) _zv=1 ;; esac
+echo "当前 zygisk=$_zv（$([ "$_zv" = 0 ] && echo 'Zygisk Next 路线' || echo '内置 Zygisk 路线')）"
+
+# 2) 生成 device-mod.sh：只改 [4/7] 的预置值，原 device.sh 一字不动
+_other=$(( 1 - _zv ))
+sed -e "s/VALUES('zygisk',1)/VALUES('zygisk',$_zv)/g" \
+    -e "s/zygisk 已预置为 1/zygisk 已预置为 $_zv（保留当前路线）/g" \
+    "$DEV" > "$RDIR/device-mod.sh"
+chmod 755 "$RDIR/device-mod.sh" 2>/dev/null
+_c_keep=$(grep -c "VALUES('zygisk',$_zv)" "$RDIR/device-mod.sh")
+_c_bad=$(grep -c "VALUES('zygisk',$_other)" "$RDIR/device-mod.sh")
+echo "device-mod.sh: 写$_zv=$_c_keep 写$_other=$_c_bad"
+[ "$_c_keep" -ge 1 ] && [ "$_c_bad" -eq 0 ] || {
+  echo "[FAIL] device.sh 补丁失败，未执行 up（原文件未改动）"
+  exit 3
+}
+
+# 3) 清单 → 位置参数（避免路径空格被 hu 拼接吃掉）
+set --
+while IFS= read -r _z; do
+  [ -f "$_z" ] || continue
+  echo "  待装: $_z"
+  set -- "$@" "$_z"
+done < "$LIST"
+echo "共 $# 个模块"
+
+# 4) 完整 up：[1/7] 停 zygote + 重建 magiskd
+#              [4/7] 按当前路线写 zygisk
+#              [5/7] 官方 --install-module
+#              [6/7] post-fs-data 合并 modules_update
+echo "magiskd before: $(pidof magiskd 2>/dev/null)"
+sh "$RDIR/device-mod.sh" up "$@" 2>&1
+echo "magiskd after : $(pidof magiskd 2>/dev/null)"
+
+# 5) 验证
+echo ""
+echo "-- settings zygisk（应仍为 $_zv）--"
+$M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- modules（已生效）--";         ls /data/adb/modules/ 2>&1
+echo "-- modules_update（应消失）--";  ls /data/adb/modules_update/ 2>&1
+echo "-- 进程 --"
+for p in magiskd zygiskd64 lspd; do
+  v=$(pidof "$p" 2>/dev/null); [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo "-- ps 全表（ZN companion）--"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd' | grep -v grep | head -30
+echo "uptime after : $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+echo "==== 安装完 ===="
+RUN
+chmod 755 "$W" 2>/dev/null
+
+out ""
+out "★ 下面会执行 device.sh up：停 zygote + 重建 magiskd ★"
+out "★ 终端 App 被杀 / 屏黑一下 / 输出断掉 = 正常，不是死机 ★"
+out "★ 等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+out "★ 脚本跑在 relay 侧，日志会落盘 $LOG ★"
+"$HU" sh "$W" 2>&1 | tee -a "$LOG" | tail -25
+sync_now
+
+out ""
+out "重开 App 后："
+out "  cat $LOG"
+out "  sh $D/brq_mod.txt status"
+out "判据：modules_update 消失、magiskd PID 变了、zygisk 值没被改路线、uptime 递增"
+out ""
+out "⛔ 别点 Magisk『重新安装』、别硬重启、别开内置 Zygisk（ZN 路线）"
+out "⛔ 别启用 {ZN Magisk Compat}；check/go 别碰（杀 keeper）"
+out "⛔ 命令整条一行，别把 sh 和路径拆成两行（上次 126 就是这个）"

@@ -1,0 +1,550 @@
+#!/system/bin/sh
+# =====================================================================
+# brq_zygisk.txt —— 软重启后 Zygisk 仍显示禁用 / 模块仍「待生效」的诊断修护
+# 放 /sdcard/Download/，一律「一行」执行：
+#   cd /sdcard/Download && sh brq_zygisk.txt probe
+#
+# 分支:
+#   probe    ⓪ 纯只读体检（不碰 zygote，最安全，先跑这个）
+#   finish   ① 补跑 --service / --boot-complete / reset_bootloop（不停 zygote）
+#   full     ② 完整框架重启：stop → post-fs-data → start → service → boot-complete
+#              （会停 zygote，终端被杀属正常；这是让模块合并 + zygisk 引擎起来的正解）
+#   reup     ③ 重跑 device.sh up（仅「改走 Magisk 内置 Zygisk」时用）
+#   builtin  ④ 改走内置 Zygisk 的操作清单（只读提示）
+#
+# ★ 真机 probe 的正确判读（2026-12-02 已翻案）★
+#   settings zygisk=0 只是模块脚本写进去的值，不代表接管成功。
+#   必须【同时】满足：zygiskd / zygisk_next / lspd 有 PID + /data/adb/lspd 有内容，
+#   才算 Zygisk Next 真正接管、主页「禁用」属预期。
+#   若 zygisk=0 + 进程全无 + lspd 空 → 接管方自己也没起来，要跑 full。
+#   若 zygisk=1 却无 .magisk/zygisk/ → magiskd 首启没读到，才需要 reup（内置路线）。
+#   LIO README 也写明：zygisk 必须在 magiskd 首次启动前写入 settings，
+#   单纯软重启重建不了引擎。
+#
+# ★ status 里 [启用] + [待生效] 两套同名模块 ★
+#   cmd_status 同时扫 /data/adb/modules/ 与 /data/adb/modules_update/。
+#   旧 soft-reboot.sh 只做 stop → --post-fs-data → start，
+#   缺 --service / --boot-complete / reset_bootloop，且没等 boot_completed，
+#   所以 modules_update 不合并、zygisk 引擎不初始化。
+#   finish 实测：不停 zygote 时重复 --post-fs-data 不触发模块升级 → 必须 full。
+#
+# ★ 所有 relay 侧输出都 exec 重定向到 /data/local/tmp/*.log ★
+#   终端 App 被 stop 杀掉后，重开 App cat 对应日志即可，不丢现场。
+#
+# ★ 2026-12-02 full 实测失败后的最终结论 ★
+#   magiskd pid 从 23:37 起一直是 22222，finish/full 都只以【客户端】身份
+#   调 --post-fs-data/--service，daemon 从未重启 → 引擎永不初始化、
+#   modules_update 永不合并。这正印证 device.sh:231 的注释和 LIO README 第 8 条：
+#   「zygisk 必须在 magiskd 首次启动前写入 settings，否则引擎永不初始化」。
+#   LIO 实机验证的组合是【Magisk 内置 Zygisk + LSPosed 2.2.x】，
+#   没有 Zygisk Next、没有 zygisksu（后者是 KSU 兼容层，本机 KSU 已证不可用）。
+#   → 正解: inspect 看清 → fix（清冲突模块 + 完整 device.sh up 重建 magiskd）。
+#
+# ★ 2026-12-02 fix 实机结果：成功 ★
+#   magiskd 22222 → 31141（daemon 真重建）、zygisk=1、modules_update 目录消失、
+#   Zygisk Next 已移除只留 LSPosed 2.2.2、zygiskd64=31361、lspd=31412、
+#   /data/adb/lspd 有 config/lock/log/monitor、uptime 递增（内核没重启）。
+#   与 LIO README 「Zygisk 已启用 / LSPosed 2.2.x 已验证」逐项吻合。
+#   → probe 的判读已按此定稿，别再信旧文本里「跑 full / reup」的提示。
+#
+# ★ 两条 Zygisk 路线，用 fix / zn 互相切换 ★
+#   fix = 内置 Zygisk：删 ZN + 预置 zygisk=1 + 完整 up（2026-12-02 已验证成功）
+#   zn  = Zygisk Next：保留/恢复 ZN + 预置 zygisk=0 + 完整 up
+#         （standalone 注入，环境隐藏更强；主页显示「禁用」属预期）
+#   共同关键：必须让 magiskd 全新启动一次，否则引擎/模块永不初始化。
+#   ZN 注入常体现在 zygote 进程里，固定 pidof zygisk_next 为『无』不等于失败；
+#   以 Magisk 模块页状态 + lspd PID + brq_lsp.txt 为准。
+#   两者二选一，别同时强开。原 device.sh 永远不动（zn 用副本 device-zn.sh）。
+#
+# ⚠️ 千万别点 Magisk 主页「重新安装」：那是修补 boot.img 写分区，
+#    BL 锁 + AVB green 会出事。咱们是 tmpfs live。
+# =====================================================================
+
+HU=/dev/.hagisk_dev/hu
+DEV=/data/local/tmp/magisk-adb/magisk-43499-device.sh
+PB=/data/local/tmp/zygisk_probe.sh
+PL=/data/local/tmp/zygisk_probe.log
+FB=/data/local/tmp/zygisk_finish.sh
+FL=/data/local/tmp/zygisk_finish.log
+WB=/data/local/tmp/zygisk_full.sh
+WL=/data/local/tmp/zygisk_full.log
+RB=/data/local/tmp/zygisk_reup.sh
+RL=/data/local/tmp/zygisk_reup.log
+IB=/data/local/tmp/zygisk_inspect.sh
+IL=/data/local/tmp/zygisk_inspect.log
+CB=/data/local/tmp/zygisk_clean.sh
+CL=/data/local/tmp/zygisk_clean.log
+XB=/data/local/tmp/zygisk_fix.sh
+XL=/data/local/tmp/zygisk_fix.log
+NB=/data/local/tmp/zygisk_zn.sh
+NL=/data/local/tmp/zygisk_zn.log
+
+say() { printf '%s\n' "$*"; }
+ok()  { say "[OK] $*"; }
+bad() { say "[FAIL] $*"; exit 1; }
+
+need_root() {
+  [ -x "$HU" ] || bad "找不到 $HU —— live root 已丢（硬重启过？需重跑 go → up）"
+  _id=$("$HU" -c id 2>/dev/null)
+  case "$_id" in uid=0*) ok "relay: $_id" ;; *) bad "hu 没拿到 root: ${_id:-空}" ;; esac
+}
+
+# relay 侧 wrapper 自己把输出落盘；这里 hu 返回后把日志取回屏幕。
+# 若终端被 stop 杀掉，hu 不会返回 —— 重开 App 手动 cat 日志即可。
+run_relay() {
+  _b=$1; _l=$2
+  "$HU" sh "$_b" 2>&1
+  say ""
+  if [ -s "$_l" ]; then
+    say "---- 落盘日志 $_l ----"
+    cat "$_l" 2>/dev/null
+  else
+    say "（日志暂未写回，重开 App 后: cat $_l）"
+  fi
+}
+
+do_probe() {
+  need_root
+  say "==== ⓪ 只读体检（不碰 zygote）===="
+  cat > "$PB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_probe.log 2>&1
+M=/debug_ramdisk/magisk
+echo "== magisk -v =="; "$M" -v 2>&1
+echo "== settings: zygisk =="
+"$M" --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "== settings: bootloop =="
+"$M" --sqlite "SELECT key,value FROM settings WHERE key='bootloop'" 2>&1
+echo "== .magisk 目录 =="; ls -l /debug_ramdisk/.magisk/ 2>&1
+echo "== .magisk/zygisk 目录（31.1 上非必需，真判据是 companion 进程）=="; ls -l /debug_ramdisk/.magisk/zygisk/ 2>&1
+echo "== /data/adb/modules（已生效）=="; ls /data/adb/modules/ 2>&1
+echo "== /data/adb/modules_update（待生效）=="; ls /data/adb/modules_update/ 2>&1
+echo "== 进程（固定 pidof 名，只作参考；ZN 进程名常不叫 zygisk_next）=="
+for _p in magiskd zygiskd zygisk_next zygiskd64 lspd lsposed; do
+  _v=$(pidof "$_p" 2>/dev/null)
+  [ -n "$_v" ] && echo "  $_p : $_v" || echo "  $_p : (无)"
+done
+echo "== ps 全表（看真实 comm / 注入进程，别只信 pidof）=="
+ps -A 2>/dev/null | grep -Ei 'zygisk|lspd|lsposed|zygote|magiskd|zn_|compat' | grep -v grep | head -40 || true
+_lp=$(pidof lspd 2>/dev/null)
+[ -n "$_lp" ] && echo "LSPD_PID=$_lp" || echo "LSPD_PID=0"
+echo "== LSPosed 目录 =="; ls -d /data/adb/lspd 2>&1
+echo "== lspd 内容 =="; ls /data/adb/lspd/ 2>&1 | head -12
+echo "== LSPosed zygisk so =="
+if ls /data/adb/modules/zygisk_lsposed/zygisk/*.so >/dev/null 2>&1; then echo "SO_PRESENT=1"; else echo "SO_PRESENT=0"; fi
+echo "== LSPosed manager package =="
+_pkg=$(pm list packages 2>/dev/null | grep -iE 'lsposed|lsp' | head -1)
+echo "LSP_MANAGER_PKG=${_pkg:-none}"
+pm path org.lsposed.manager 2>&1 | head -3 || true
+echo "== 模块 disable 标记（全部）=="
+for _m in /data/adb/modules/*; do
+  [ -d "$_m" ] || continue
+  echo "  ${_m##*/} : $([ -e "$_m/disable" ] && echo 禁用 || echo 启用)"
+done
+echo "== ZN Magisk Compat =="
+if [ -d /data/adb/modules/zn_magisk_compat ]; then
+  [ -e /data/adb/modules/zn_magisk_compat/disable ] && echo "COMPAT_DISABLED=1" || echo "COMPAT_DISABLED=0"
+else
+  echo "COMPAT_ABSENT=1"
+fi
+echo "== kernel uptime =="; cut -d' ' -f1 /proc/uptime
+echo "== soft_reboot.log 尾部 =="; tail -18 /data/local/tmp/soft_reboot.log 2>&1
+echo "== probe 完 =="
+EOF
+  chmod 755 "$PB" 2>/dev/null
+  run_relay "$PB" "$PL"
+  say ""
+  say "判读（2026-12-02 二次翻案：别被固定 pidof 名骗了）"
+  say "  A) 内置 Zygisk：zygisk=1 + magiskd PID 已变 + zygiskd64 有 PID"
+  say "     + modules_update 消失 + LSPD_PID>0 + lspd 有 config/log"
+  say "  B) Zygisk Next：zygisk=0（设置页开关关、主页可能仍显示『启用』=运行时有注入）"
+  say "     ZN 常注入进 zygote，comm 不一定叫 zygisk_next；"
+  say "     故【zygisk_next:(无) 不能单独判定失败】。看 ps 全表 + Magisk 模块页状态。"
+  say "     真判据：ZN 模块卡片显示 zygote/zygote_secondary injected，"
+  say "            或 ps 全表有 ZN/ZL 痕迹；LSPD_PID>0 + /data/adb/lspd 完整。"
+  say "  ★ 若 LSPD_PID>0 且 lspd 完整，别再跑 zn/fix/full/finish；"
+  say "    LSPosed『未生效』通常在管理器 / 模块 .so / 作用域 / zn_magisk_compat，"
+  say "    跑 sh /sdcard/Download/brq_lsp.txt 只读定位。"
+  say "  ⚠ 仅当 LSPD_PID=0 且 lspd 空、模块页也没 injected，才是注入层没起来 → 跑 zn"
+  say "  ⚠ COMPAT_DISABLED=0（zn_magisk_compat 启用）= 冲突，禁用它再 soft"
+  say "  • .magisk/zygisk/ 在 31.1 上非必需路径；别当硬判据"
+  say "  • full / finish 不重启 daemon，已实证无效，别重复"
+}
+
+do_finish() {
+  need_root
+  say "==== ① 补完启动流程（不停 zygote）===="
+  cat > "$FB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_finish.log 2>&1
+M=/debug_ramdisk/magisk
+# 不跑 stop/start，所以别把 sys.boot_completed 置 0（置了没人恢复）
+echo "-- --post-fs-data --"; "$M" --post-fs-data 2>&1
+echo "-- --service --"; "$M" --service 2>&1
+sleep 2
+echo "-- --boot-complete --"; "$M" --boot-complete 2>&1
+"$M" --sqlite "INSERT OR REPLACE INTO settings (key,value) VALUES('bootloop',0)" >/dev/null 2>&1
+echo "-- 之后 modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo "-- 之后 modules --"; ls /data/adb/modules/ 2>&1
+echo "-- magiskd --"; pidof magiskd 2>&1
+echo "-- finish 完 --"
+EOF
+  chmod 755 "$FB" 2>/dev/null
+  run_relay "$FB" "$FL"
+  say ""
+  say "实测：不停 zygote、不重启 magiskd，重复 --post-fs-data 不会合并模块。"
+  say "→ 别再重复 finish/full，直接跑 fix"
+}
+
+do_full() {
+  need_root
+  say "==== ② 完整框架重启（内核不动，模块合并 + zygisk 引擎初始化）===="
+  say "★ 会停 zygote → 终端 App 被杀、屏幕黑一下、输出断掉，属正常 ★"
+  say "★ 等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+  say "★ 不重写 zygisk=1：保持 Zygisk Next 的 standalone 接管路线 ★"
+  cat > "$WB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_full.log 2>&1
+M=/debug_ramdisk/magisk
+echo "== full: framework restart (kernel stays) =="
+echo "uptime before: $(cut -d' ' -f1 /proc/uptime)"
+setprop sys.boot_completed 0 2>/dev/null
+setprop dev.bootcomplete 0 2>/dev/null
+echo "-- stopping zygote/framework --"
+stop
+sleep 2
+echo "-- magisk --post-fs-data (merge modules_update) --"
+"$M" --post-fs-data 2>&1
+echo "-- starting zygote/framework --"
+start
+_i=0
+while [ "$_i" -lt 45 ]; do
+  sleep 2
+  [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] && break
+  _i=$((_i + 1))
+done
+echo "-- magisk --service --"; "$M" --service 2>&1
+sleep 2
+echo "-- magisk --boot-complete --"; "$M" --boot-complete 2>&1
+"$M" --sqlite "INSERT OR REPLACE INTO settings (key,value) VALUES('bootloop',0)" >/dev/null 2>&1
+echo "-- modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo "-- modules --"; ls /data/adb/modules/ 2>&1
+echo "-- 进程 --"
+for _p in magiskd zygiskd zygisk_next zygiskd64 lspd lsposed; do
+  _v=$(pidof "$_p" 2>/dev/null)
+  [ -n "$_v" ] && echo "  $_p : $_v" || echo "  $_p : (无)"
+done
+echo "-- lspd 内容 --"; ls /data/adb/lspd/ 2>&1 | head -12
+echo "-- settings zygisk --"
+"$M" --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "uptime after : $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+echo "== full done =="
+EOF
+  chmod 755 "$WB" 2>/dev/null
+  run_relay "$WB" "$WL"
+  say ""
+  say "重开终端 App 后："
+  say "   cat /data/local/tmp/zygisk_full.log"
+  say "   cd /sdcard/Download && sh brq_zygisk.txt probe"
+  say "实测（2026-12-02）：full 也没重启 magiskd，模块仍没合并、引擎仍无。"
+  say "→ 别再重复 full，直接跑 fix（清冲突模块 + 完整 up 重建 daemon）"
+}
+
+do_reup() {
+  need_root
+  [ -f "$DEV" ] || bad "缺 $DEV，先跑 sh brq_magisk.txt prepare"
+  say "==== ③ 重跑 device.sh up（仅【改走内置 Zygisk】时用）===="
+  say "⚠️ 注意：device.sh [4/7] 会重写 zygisk=1，与 Zygisk Next 冲突。"
+  say "   留 standalone 路线请改用 full，别跑这个。"
+  say "★ 会停 zygote → 终端被杀属正常；等 40~90 秒重开 App，别强制重启 ★"
+  cat > "$RB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_reup.log 2>&1
+sh /data/local/tmp/magisk-adb/magisk-43499-device.sh up
+echo "-- reup 后 modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo "-- reup 后 settings zygisk --"
+/debug_ramdisk/magisk --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- reup 完 --"
+EOF
+  chmod 755 "$RB" 2>/dev/null
+  run_relay "$RB" "$RL"
+  say "重开 App 后: cat /data/local/tmp/zygisk_reup.log ; sh brq_magisk.txt status"
+}
+
+do_inspect() {
+  need_root
+  say "==== ⓪ 模块清点（只读，看清楚哪些该删）===="
+  cat > "$IB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_inspect.log 2>&1
+for _base in /data/adb/modules /data/adb/modules_update; do
+  echo "== $_base =="
+  for _d in "$_base"/*; do
+    [ -d "$_d" ] || continue
+    _id="?"; _name="?"; _ver="?"
+    [ -f "$_d/module.prop" ] && {
+      _id=$(sed -n 's/^id=//p' "$_d/module.prop" | head -1)
+      _name=$(sed -n 's/^name=//p' "$_d/module.prop" | head -1)
+      _ver=$(sed -n 's/^version=//p' "$_d/module.prop" | head -1)
+    }
+    echo "  ${_d##*/}  id=$_id  name=$_name  ver=$_ver  prop=$([ -f "$_d/module.prop" ] && echo 有 || echo 无)"
+  done
+done
+echo "== 冲突候选判据 =="
+echo "  name 含 'Zygisk Next' / 'ZygiskSU' / 'KernelSU' → 删"
+echo "  id   为 zygisksu / zygisk_next / zygisknext     → 删"
+echo "  其余（LSPosed / fgetpriority / auditpatch / 隐藏类）→ 保留"
+echo "== magiskd pid（看它有没有重启过）=="
+pidof magiskd 2>&1
+EOF
+  chmod 755 "$IB" 2>/dev/null
+  run_relay "$IB" "$IL"
+}
+
+# 在 relay 侧按 module.prop 精确删除冲突模块；删不干净就 abort，不白停 zygote
+do_clean() {
+  need_root
+  say "==== ① 清理冲突模块（Zygisk Next / zygisksu）===="
+  cat > "$CB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_clean.log 2>&1
+_hit=0
+for _base in /data/adb/modules /data/adb/modules_update; do
+  for _d in "$_base"/*; do
+    [ -d "$_d" ] || continue
+    _id=""; _name=""
+    [ -f "$_d/module.prop" ] && {
+      _id=$(sed -n 's/^id=//p' "$_d/module.prop" | head -1)
+      _name=$(sed -n 's/^name=//p' "$_d/module.prop" | head -1)
+    }
+    _kill=0
+    case "$_id" in zygisksu|zygisk_next|zygisknext) _kill=1;; esac
+    case "$_name" in *"Zygisk Next"*|*ZygiskNext*|*ZygiskSU*|*KernelSU*) _kill=1;; esac
+    if [ "$_kill" = 1 ]; then
+      echo "  删 $_d  (id=$_id name=$_name)"
+      rm -rf "$_d" 2>&1
+      _hit=$((_hit+1))
+    else
+      echo "  留 $_d  (id=$_id name=$_name)"
+    fi
+  done
+done
+echo "命中删除: $_hit"
+echo "-- 删后残留冲突扫描 --"
+_left=0
+for _base in /data/adb/modules /data/adb/modules_update; do
+  for _d in "$_base"/*; do
+    [ -f "$_d/module.prop" ] || continue
+    _id=$(sed -n 's/^id=//p' "$_d/module.prop" | head -1)
+    _name=$(sed -n 's/^name=//p' "$_d/module.prop" | head -1)
+    case "$_id" in zygisksu|zygisk_next|zygisknext) echo "  残留 $_d"; _left=$((_left+1));; esac
+    case "$_name" in *"Zygisk Next"*|*ZygiskNext*|*ZygiskSU*|*KernelSU*) echo "  残留 $_d"; _left=$((_left+1));; esac
+  done
+done
+echo "残留: $_left"
+echo "-- 把 settings 先写成 1（reup 还会再写一次）--"
+/debug_ramdisk/magisk --sqlite "INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)" 2>&1
+echo "CLEAN_HIT=$_hit"
+echo "CLEAN_LEFT=$_left"
+echo "== clean 完 =="
+EOF
+  chmod 755 "$CB" 2>/dev/null
+  run_relay "$CB" "$CL"
+  if grep -q '^CLEAN_LEFT=[1-9]' "$CL" 2>/dev/null; then
+    bad "仍有冲突模块残留。请到 Magisk 管理器里手动点『移除』，再重跑 fix（不要硬重启）"
+  fi
+  if grep -q '^CLEAN_HIT=0' "$CL" 2>/dev/null; then
+    say "[i] 没匹配到自动删除项：若你已在管理器手动移除，可继续；"
+    say "    否则先跑 inspect 看清 id/name，确认 Zygisk Next / zygisksu 确实不在了"
+  fi
+  ok "冲突模块已清干净，zygisk 预置为 1"
+}
+
+do_fix() {
+  need_root
+  [ -f "$DEV" ] || bad "缺 $DEV，先跑 sh brq_magisk.txt prepare"
+  say "==== ② 切回【内置 Zygisk】：清理 ZN → 完整重建 magiskd ===="
+  do_clean
+  say ""
+  say "★ 下面会执行 device.sh up：magisk --stop + 停 zygote + 重挂 tmpfs"
+  say "  → magiskd 全新启动（不再 pid 22222）→ [4/7] 写 zygisk=1"
+  say "  → [6/7] post-fs-data 合并 modules_update → service → boot-complete"
+  say "★ 终端 App 会被杀、屏幕黑一下、输出断掉，属正常"
+  say "★ 等 40~90 秒重开 App，绝对别长按电源强制重启"
+  cat > "$XB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_fix.log 2>&1
+echo "== fix: device.sh up =="
+echo "relay-side uid : $(id -u)  (必须 0，否则 device.sh 会 die)"
+echo "magiskd before: $(pidof magiskd 2>/dev/null)"
+sh /data/local/tmp/magisk-adb/magisk-43499-device.sh up
+echo "magiskd after : $(pidof magiskd 2>/dev/null)"
+echo "-- settings zygisk --"
+/debug_ramdisk/magisk --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- .magisk/zygisk 引擎目录 --"; ls -l /debug_ramdisk/.magisk/zygisk/ 2>&1
+echo "-- modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo "-- modules --"; ls /data/adb/modules/ 2>&1
+echo "-- 进程 --"
+for _p in magiskd zygiskd zygisk_next zygiskd64 lspd lsposed; do
+  _v=$(pidof "$_p" 2>/dev/null)
+  [ -n "$_v" ] && echo "  $_p : $_v" || echo "  $_p : (无)"
+done
+echo "-- lspd 内容 --"; ls /data/adb/lspd/ 2>&1 | head -12
+echo "uptime: $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+echo "== fix done =="
+EOF
+  chmod 755 "$XB" 2>/dev/null
+  run_relay "$XB" "$XL"
+  say ""
+  say "重开 App 后: cat /data/local/tmp/zygisk_fix.log ; sh brq_zygisk.txt probe"
+}
+
+do_zn() {
+  need_root
+  [ -f "$DEV" ] || bad "缺 $DEV，先跑 sh brq_magisk.txt prepare"
+  say "==== ⑤ 切到 Zygisk Next（standalone / 环境隐藏）===="
+  say "原理：magiskd 首启前把 zygisk 写成 0，关掉内置引擎；"
+  say "      完整 up 重建 daemon + 合并模块 + 新 zygote，让 ZN 自己注入。"
+  say "★ 会停 zygote → 终端 App 被杀、屏幕黑一下，属正常 ★"
+  say "★ 等 40~90 秒重开 App，绝对别长按电源强制重启 ★"
+  cat > "$NB" <<'EOF'
+#!/system/bin/sh
+exec > /data/local/tmp/zygisk_zn.log 2>&1
+D=/data/local/tmp/magisk-adb
+M=/debug_ramdisk/magisk
+echo "== zn: 切到 Zygisk Next =="
+echo "uptime before: $(cut -d' ' -f1 /proc/uptime)"
+
+# ---- 1) 确认 ZN 模块在（fix 曾把它 rm -rf 掉）----
+ZN=0
+for _base in /data/adb/modules /data/adb/modules_update; do
+  for _d in "$_base"/*; do
+    [ -f "$_d/module.prop" ] || continue
+    _id=$(sed -n 's/^id=//p' "$_d/module.prop" | head -1)
+    _nm=$(sed -n 's/^name=//p' "$_d/module.prop" | head -1)
+    case "$_id" in zygisksu|zygisk_next|zygisknext) ZN=1;; esac
+    case "$_nm" in *"Zygisk Next"*|*ZygiskNext*|*ZygiskSU*) ZN=1;; esac
+  done
+done
+echo "ZN module present: $ZN"
+
+# ---- 2) 不在就从 /sdcard/Download 找 zip 自动补回 ----
+if [ "$ZN" = 0 ]; then
+  echo "-- 扫描 /sdcard/Download 找 Zygisk Next zip --"
+  for _z in /sdcard/Download/*zygisk* /sdcard/Download/*Zygisk* \
+            /sdcard/Download/*ZN* /sdcard/Download/*zn*; do
+    [ -f "$_z" ] || continue
+    _p=$(unzip -p "$_z" module.prop 2>/dev/null)
+    case "$_p" in
+      *"Zygisk Next"*|*ZygiskSU*|*id=zygisksu*|*id=zygisk_next*)
+        echo "  找到 $_z"
+        _id=$(printf '%s\n' "$_p" | sed -n 's/^id=//p' | head -1)
+        [ -n "$_id" ] || _id=zygisksu
+        mkdir -p "/data/adb/modules_update/$_id"
+        unzip -o "$_z" -d "/data/adb/modules_update/$_id" 2>&1
+        ZN=1
+        break
+        ;;
+    esac
+  done
+fi
+
+if [ "$ZN" = 0 ]; then
+  echo "[FAIL] 找不到 Zygisk Next 模块（之前 fix 的 clean 已删掉）。"
+  echo "       Magisk 管理器 → 模块 → 从本地安装 → 选 Zygisk Next 1.5.3 zip"
+  echo "       刷完【不要点重启、不要软重启】，回来重跑: sh brq_zygisk.txt zn"
+  echo "ZN_MISSING=1"
+  exit 2
+fi
+
+# ---- 3) 生成 device-zn.sh：只把 [4/7] 的 zygisk=1 改成 0 ----
+# 用重定向而非 sed -i（Android toybox sed 的 -i 行为不一），原 device.sh 不动
+sed -e "s/VALUES('zygisk',1)/VALUES('zygisk',0)/g" \
+    -e "s/zygisk 已预置为 1/zygisk 已预置为 0（Zygisk Next 接管）/g" \
+    "$D/magisk-43499-device.sh" > "$D/device-zn.sh"
+chmod 755 "$D/device-zn.sh"
+_c0=$(grep -c "VALUES('zygisk',0)" "$D/device-zn.sh")
+_c1=$(grep -c "VALUES('zygisk',1)" "$D/device-zn.sh")
+echo "device-zn.sh: 写0=$_c0 写1=$_c1"
+[ "$_c0" -ge 1 ] && [ "$_c1" -eq 0 ] || {
+  echo "[FAIL] device.sh 补丁失败，未执行 up（原 device.sh 未改动）"
+  exit 3
+}
+
+# ---- 4) magiskd 首启前先写 0（双保险）----
+echo "-- settings 预置 0 --"
+"$M" --sqlite "INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',0)" 2>&1
+
+# ---- 5) 完整 up：重建 magiskd + 合并 modules_update + 新 zygote ----
+echo "magiskd before: $(pidof magiskd 2>/dev/null)"
+sh "$D/device-zn.sh" up 2>&1
+echo "magiskd after : $(pidof magiskd 2>/dev/null)"
+
+# ---- 6) 等 ZN daemon / lspd（最多 60 秒）----
+_i=0
+while [ "$_i" -lt 20 ]; do
+  sleep 3
+  _zp=$(pidof zygisk_next zygiskd zygiskd64 2>/dev/null)
+  _lp=$(pidof lspd 2>/dev/null)
+  [ -n "$_zp" ] && [ -n "$_lp" ] && break
+  _i=$((_i + 1))
+done
+
+echo "-- settings zygisk --"
+"$M" --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo "-- .magisk/zygisk（ZN 路线应不存在，正常）--"
+ls -l /debug_ramdisk/.magisk/zygisk/ 2>&1
+echo "-- modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo "-- modules --"; ls /data/adb/modules/ 2>&1
+echo "-- 进程 --"
+for _p in magiskd zygiskd zygisk_next zygiskd64 lspd lsposed; do
+  _v=$(pidof "$_p" 2>/dev/null)
+  [ -n "$_v" ] && echo "  $_p : $_v" || echo "  $_p : (无)"
+done
+echo "-- lspd 内容 --"; ls /data/adb/lspd/ 2>&1 | head -12
+echo "uptime after : $(cut -d' ' -f1 /proc/uptime)  (递增=没硬重启)"
+echo "== zn done =="
+EOF
+  chmod 755 "$NB" 2>/dev/null
+  run_relay "$NB" "$NL"
+  say ""
+  if grep -q 'ZN_MISSING=1' "$NL" 2>/dev/null; then
+    say "→ 先在 Magisk 管理器重新刷入 Zygisk Next 1.5.3，再跑一次 zn"
+    say "  （别点重启/软重启；软重启不重建 daemon，正是之前那个坑）"
+    exit 2
+  fi
+  if grep -q '\[FAIL\]' "$NL" 2>/dev/null; then
+    say "→ 有 FAIL，看 $NL；原 device.sh 未改动，可随时用 fix 切回内置"
+    exit 3
+  fi
+  say "判据：zygisk=0（主页『禁用』属预期）+ zygisk_next/zygiskd 有 PID"
+  say "      + lspd 有 PID + /data/adb/lspd 有 config/log + LSPosed 管理器已激活"
+  say "⚠ 只看 zygisk=0 不算成功：进程全无 + lspd 空 = ZN 没起来，重跑 zn"
+  say "回退到内置 Zygisk：sh /sdcard/Download/brq_zygisk.txt fix"
+}
+
+do_builtin() {
+  need_root
+  say "==== ④ 改用 Magisk 内置 Zygisk 的操作清单 ===="
+  say "1) Magisk 管理器 → 模块 → 移除 Zygisk Next（standalone）"
+  say "   顺带移除 zygisksu（KSU 兼容层，本机无 KSU，留着会干扰）"
+  say "2) 设置 → 把 Zygisk 开关打开（写 settings=1）"
+  say "3) 回终端跑: sh /sdcard/Download/brq_zygisk.txt reup"
+  say "   （magiskd 只在首启读一次 zygisk，单纯软重启不重建引擎）"
+  say "4) 重开 App 后 probe 应看到 .magisk/zygisk/ 非空、主页显示启用"
+  say ""
+  say "注意：Zygisk Next 与内置 Zygisk 二选一，别两个都强开。"
+}
+
+case "${1:-}" in
+  inspect) do_inspect ;;
+  probe)   do_probe ;;
+  finish)  do_finish ;;
+  full)    do_full ;;
+  clean)   do_clean ;;
+  fix)     do_fix ;;
+  zn)      do_zn ;;
+  reup)    do_reup ;;
+  builtin) do_builtin ;;
+  *) say "用法: sh brq_zygisk.txt [inspect|probe|clean|fix|zn|finish|full|reup|builtin]"; exit 2 ;;
+esac

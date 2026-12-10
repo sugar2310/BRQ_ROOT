@@ -1,0 +1,43 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.brq.rootassist'
+    compileSdk 31
+    // 离线 SDK 里只有 31.0.0，写死避免 AGP 去联网拉默认 build-tools
+    buildToolsVersion '31.0.0'
+
+    defaultConfig {
+        applicationId 'com.brq.rootassist'
+        minSdk 29          // BRQ-AN00 = HarmonyOS 4.2 / API 31；29 是 Shizuku 侧下限
+        targetSdk 31
+        versionCode 2
+        versionName '2.0-shizuku-v5b3'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    // 12MB 的 Magisk live zip 不再二次压缩，assets 读取更快
+    aaptOptions {
+        noCompress 'zip'
+    }
+
+    buildTypes {
+        debug  { minifyEnabled false }
+        release { minifyEnabled false }
+    }
+
+    lintOptions {
+        abortOnError false
+        disable 'MissingApplicationIcon'
+    }
+}
+
+dependencies {
+    // 唯一新增依赖：Shizuku API + Provider（用于 v11+ 的 Binder 注入）。
+    // 不用 AppCompat / Material / 任何 UI 库；布局与主题全是系统原生。
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
+}

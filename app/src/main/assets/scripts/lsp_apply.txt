@@ -1,0 +1,332 @@
+#!/bin/sh
+# 通用 · LSPosed(Zygisk 版) 模块生效脚本
+#
+# 和机型专用版的区别：不写死 BRQ、不写死 /dev/.hagisk_dev/hu、不写死 Zygisk Next、
+# 不写死 zygisk_lsposed 目录名、不写死 /sdcard/Download、不依赖任何私有 up 脚本。
+# 适用于：Magisk / KernelSU / APatch / 任意能提供 root 的后端；
+#         内置 Zygisk 或 Zygisk Next 均可；正式安装或 tmpfs live 安装均可。
+#
+# 「生效」= 重启 zygote，让 Zygisk 重新枚举模块并注入 system_server。
+# 专治：框架已激活、模块已识别，但 HMA 一类模块显示「系统服务未运行」。
+#
+# 用法（整条一行，别按回车拆开）：
+#   sh lsp_apply.txt            # 自动判状态 → 重启框架使模块生效
+#   sh lsp_apply.txt probe      # 纯只读体检，零动作
+#   sh lsp_apply.txt soft       # 强制只重启框架
+#   sh lsp_apply.txt reboot     # 正式安装且模块未合并时：重启设备（最通用解法）
+#   sh lsp_apply.txt help       # 说明
+#
+# 可选环境变量：
+#   LSP_ROOT_CMD='hu sh'        # 自定义 root 执行器前缀，脚本把 RUN 脚本路径追加在末尾
+#                               # 例：'su -c sh' / '/data/adb/ksu/bin/ksu -c sh'
+#   LSP_UP_CMD='sh /path/up.sh' # live 安装下、模块未合并时要调用的完整重建命令
+#
+# 脚本改不了的（LSPosed 机制决定，任何脚本都改不了）：
+#   LSPosed 管理器 → 模块 → 作用域：需要 framework 的模块必须勾「系统框架」。
+#
+# 红线：别硬重启 live 安装；别动 SELinux 策略重载；命令整条一行。
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || SELF_DIR=/data/local/tmp
+LOGDIR="$SELF_DIR/lsp_logs"
+mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/data/local/tmp
+RUN="$LOGDIR/.lsp_apply_run.sh"
+RUNLOG="$LOGDIR/lsp_apply_run.log"
+HOSTLOG="$LOGDIR/lsp_apply.log"
+
+MODE=${1:-on}
+case "$MODE" in on|probe|soft|reboot|help) ;; *) echo "[FAIL] 未知参数: $MODE（on/probe/soft/reboot/help）"; exit 1;; esac
+
+if [ "$MODE" = help ]; then
+  echo "通用 LSPosed 模块生效脚本"
+  echo "  sh lsp_apply.txt          自动：未合并→给对应解法；已合并→重启 zygote"
+  echo "  sh lsp_apply.txt probe    只读体检"
+  echo "  sh lsp_apply.txt soft     强制重启框架"
+  echo "  sh lsp_apply.txt reboot   正式安装下重启设备（live 安装会被拦下）"
+  echo "  LSP_ROOT_CMD / LSP_UP_CMD 见脚本头部注释"
+  echo "  作用域仍需手动：LSPosed → 模块 → 勾『系统框架』"
+  exit 0
+fi
+
+# ---------- root 后端探测（通用）----------
+HU=/dev/.hagisk_dev/hu
+ROOT_KIND=none
+if [ -n "${LSP_ROOT_CMD:-}" ]; then
+  ROOT_KIND=custom
+elif [ "$(id -u 2>/dev/null)" = "0" ]; then
+  ROOT_KIND=uid0
+elif [ -x "$HU" ] && "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; then
+  ROOT_KIND=hu
+elif command -v su >/dev/null 2>&1 && su -c id 2>/dev/null | grep -q 'uid=0(root)'; then
+  ROOT_KIND=su
+fi
+
+as_root() {
+  case "$ROOT_KIND" in
+    uid0)    sh "$RUN" ;;
+    hu)      "$HU" sh "$RUN" ;;
+    su)      su -c "sh \"$RUN\"" ;;
+    custom)  sh -c "$LSP_ROOT_CMD \"$RUN\"" ;;
+    *)       return 1 ;;
+  esac
+}
+
+# ---------- 生成 root 侧脚本（先重定向，stop 杀 App 也不丢日志）----------
+# $1 DO_SOFT  $2 DO_REBOOT  $3 TAG  $4 DO_FORCE
+build_run() {
+  {
+    echo '#!/system/bin/sh'
+    echo "DO_SOFT=$1"
+    echo "DO_REBOOT=$2"
+    echo "TAG=$3"
+    echo "DO_FORCE=$4"
+    echo "RUNLOG=$RUNLOG"
+    cat <<'EOS'
+mkdir -p "$(dirname "$RUNLOG")" 2>/dev/null
+exec > "$RUNLOG" 2>&1
+
+echo "==== 通用 LSP 模块生效 TAG=$TAG ===="
+echo "TS=$(date '+%F %T')"
+echo "ROOT_UID=$(id -u 2>/dev/null)"
+
+# ---- 可选组件探测：缺哪个都不致命，只标注 UNKNOWN ----
+MAGISK=""
+for c in /debug_ramdisk/magisk /data/adb/magisk/magisk /sbin/magisk; do
+  [ -x "$c" ] && { MAGISK=$c; break; }
+done
+if [ -z "$MAGISK" ]; then
+  p=$(command -v magisk 2>/dev/null)
+  [ -n "$p" ] && [ -x "$p" ] && MAGISK=$p
+fi
+[ -n "$MAGISK" ] && echo "MAGISK_BIN=$MAGISK" || echo "MAGISK_BIN=NONE (KSU/APatch/纯 relay 也正常)"
+
+sqlite_zyg() {
+  [ -z "$MAGISK" ] && { echo ""; return; }
+  raw=$("$MAGISK" --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | head -1)
+  v=$(printf '%s\n' "$raw" | sed -n 's/^value=\([0-9][0-9]*\)$/\1/p' | head -1)
+  [ -z "$v" ] && v=$(printf '%s\n' "$raw" | tr '|' '\n' | sed -n 's/^value=\([0-9][0-9]*\)$/\1/p' | head -1)
+  [ -z "$v" ] && v=$(printf '%s\n' "$raw" | grep -oE '[0-9]+' | tail -1)
+  echo "$v"
+}
+
+Z_BEFORE=$(sqlite_zyg)
+LIVE=0
+[ -f /debug_ramdisk/.magisk/live ] && LIVE=1
+echo "MAGISK_LIVE=$LIVE   (1=tmpfs live 安装，禁止 reboot；0=正式安装)"
+
+# ---- LSPosed 模块发现：不写死目录名 ----
+LSP_MODS=""
+for d in /data/adb/modules/*; do
+  [ -d "$d" ] || continue
+  n=$(basename "$d")
+  hit=0
+  case "$n" in *[lL][sS][pP]*osed*|*lsposed*) hit=1 ;; esac
+  [ -f "$d/module.prop" ] && grep -qiE 'lsposed|lsp' "$d/module.prop" 2>/dev/null && hit=1
+  [ -f "$d/daemon.apk" ] || [ -f "$d/manager.apk" ] && hit=1
+  [ "$hit" = "1" ] && LSP_MODS="$LSP_MODS $n"
+done
+LSP_SO=0
+for n in $LSP_MODS; do
+  if ls /data/adb/modules/"$n"/zygisk/*.so >/dev/null 2>&1; then LSP_SO=1; fi
+done
+LSPD_DIR=0; [ -d /data/adb/lspd ] && LSPD_DIR=1
+LSP_EVIDENCE=0
+# 实质证据：模块目录 + (zygisk .so / lspd 数据目录 / lspd 进程) 至少一项
+if [ -n "$LSP_MODS" ]; then
+  if [ "$LSP_SO" = "1" ] || [ "$LSPD_DIR" = "1" ] || [ -n "$(pidof lspd 2>/dev/null)" ]; then
+    LSP_EVIDENCE=1
+  fi
+fi
+
+echo "== ① BEFORE =="
+echo "  LSP_MODS=$LSP_MODS"
+echo "  LSP_SO=$LSP_SO  LSPD_DIR=$LSPD_DIR  LSP_EVIDENCE=$LSP_EVIDENCE"
+echo "  SETTINGS_ZYGISK=${Z_BEFORE:-UNKNOWN}  (0=ZN/外部实现，1=Magisk 内置，本脚本不改写)"
+echo "  MAGISKD=$(pidof magiskd 2>/dev/null | awk '{print $1}')"
+echo "  ZYGOTE=$(pidof zygote64 2>/dev/null | awk '{print $1}')"
+echo "  LSPD=$(pidof lspd 2>/dev/null | awk '{print $1}')"
+echo "  UPTIME=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+echo "  BOOT_COMPLETED=$(getprop sys.boot_completed 2>/dev/null)"
+echo "  MODULES=$(ls -A /data/adb/modules 2>/dev/null | tr '\n' ' ')"
+if [ -d /data/adb/modules_update ] && [ -n "$(ls -A /data/adb/modules_update 2>/dev/null)" ]; then
+  echo "  MODULES_UPDATE=$(ls -A /data/adb/modules_update 2>/dev/null | tr '\n' ' ')"
+  echo "  UPDATE_NONEMPTY=1"; UP_CNT=$(ls -A /data/adb/modules_update 2>/dev/null | wc -l)
+else
+  echo "  MODULES_UPDATE=(空/不存在)"; echo "  UPDATE_NONEMPTY=0"; UP_CNT=0
+fi
+echo "-- 注入相关进程 --"
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|magiskd|ksud|apd' | grep -v grep | head -12
+echo "-- LSPosed 管理器/模块 APK（参考）--"
+pm list packages 2>/dev/null | grep -iE 'lsposed|hidemyapplist|hma|xposed' | head -8 || echo "  (未找到)"
+
+# ---- 决策 ----
+echo "== ② 路由决策 =="
+if [ "$DO_REBOOT" = "1" ]; then
+  if [ "$LIVE" = "1" ]; then
+    echo "  DECISION=BLOCK_REBOOT_LIVE  ← tmpfs live 重启即全丢，已拦下"
+    echo "  请用你自己的完整 up 流程（LSP_UP_CMD）重建"
+    echo "==== 完 ===="; exit 4
+  fi
+  echo "  DECISION=REBOOT  ← 正式安装：重启设备是最通用可靠的模块合并方式"
+  sync 2>/dev/null; echo "  REBOOTING=1"; sync 2>/dev/null
+  reboot 2>/dev/null || /system/bin/reboot 2>/dev/null
+  echo "  REBOOT_CMD_FAILED=1"
+  echo "==== 完 ===="; exit 0
+fi
+
+if [ "$UP_CNT" -gt 0 ]; then
+  if [ "$LIVE" = "1" ]; then
+    echo "  DECISION=NEED_UP  ← live 安装且模块未合并：soft/finish 无效，需完整重建 magiskd"
+    echo "  提示：设 LSP_UP_CMD='sh /你的路径/brq_apply.txt'，或同目录放 brq_apply.txt"
+    echo "==== 完 ===="; exit 3
+  fi
+  echo "  DECISION=NEED_REBOOT  ← 正式安装且模块未合并：跑 sh lsp_apply.txt reboot"
+  echo "  （不擅自重启；本轮不白停框架）"
+  echo "==== 完 ===="; exit 5
+fi
+
+if [ "$LSP_EVIDENCE" = "0" ] && [ "$DO_FORCE" != "1" ]; then
+  echo "  DECISION=PROBE_ONLY_NO_LSP  ← 没检测到 LSPosed 迹象，重启框架无意义"
+  echo "  若确实装了但目录名特殊，用 sh lsp_apply.txt soft 强制"
+  echo "==== 完 ===="; exit 6
+fi
+
+echo "  DECISION=SOFT  ← 模块已合并，只缺 framework 重新注入"
+if [ "$DO_SOFT" != "1" ]; then
+  echo "  PROBE_ONLY=1（未改动）"; echo "==== 完 ===="; exit 0
+fi
+
+B_ZYGOTE=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+B_MAGISKD=$(pidof magiskd 2>/dev/null | awk '{print $1}')
+
+echo "== ③ 重启框架（终端 App 可能被杀，属正常）=="
+echo "   stop ..."
+stop 2>/dev/null
+sleep 2
+if [ -n "$MAGISK" ]; then
+  echo "   magisk --post-fs-data ..."
+  "$MAGISK" --post-fs-data 2>/dev/null
+fi
+echo "   start ..."
+start 2>/dev/null
+i=0
+while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ $i -lt 45 ]; do
+  sleep 2; i=$((i+1))
+done
+echo "   BOOT_WAIT=$i/45"
+if [ -n "$MAGISK" ]; then
+  "$MAGISK" --service 2>/dev/null
+  "$MAGISK" --boot-complete 2>/dev/null
+  "$MAGISK" --sqlite "UPDATE settings SET value=0 WHERE key='bootloop'" 2>/dev/null
+fi
+j=0
+while [ $j -lt 15 ]; do
+  [ -n "$(pidof lspd 2>/dev/null)" ] && break
+  sleep 2; j=$((j+1))
+done
+echo "   LSPD_WAIT=$j/15"
+
+echo "== ④ AFTER 判据 =="
+A_ZYGOTE=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+A_MAGISKD=$(pidof magiskd 2>/dev/null | awk '{print $1}')
+A_LSPD=$(pidof lspd 2>/dev/null | awk '{print $1}')
+Z_AFTER=$(sqlite_zyg)
+echo "  ZYGOTE_PID=$A_ZYGOTE   (BEFORE=$B_ZYGOTE)"
+echo "  MAGISKD_PID=$A_MAGISKD (BEFORE=$B_MAGISKD)"
+echo "  LSPD_PID=$A_LSPD"
+echo "  UPTIME=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+echo "  BOOT_COMPLETED=$(getprop sys.boot_completed 2>/dev/null)"
+echo "  SETTINGS_ZYGISK=${Z_AFTER:-UNKNOWN}"
+if [ -n "$B_ZYGOTE" ] && [ -n "$A_ZYGOTE" ] && [ "$B_ZYGOTE" != "$A_ZYGOTE" ]; then
+  echo "  ZYGOTE_CHANGED=1  ★ framework 已重新注入"
+else
+  echo "  ZYGOTE_CHANGED=0  ← 没换 zygote，注入没重建"
+fi
+if [ -z "$Z_BEFORE" ] || [ -z "$Z_AFTER" ]; then
+  echo "  ZYGISK_UNCHANGED=-1 (读数不可用，不判路线)"
+elif [ "$Z_BEFORE" = "$Z_AFTER" ]; then
+  echo "  ZYGISK_UNCHANGED=1  ★ Zygisk 路线未被改写"
+else
+  echo "  ZYGISK_UNCHANGED=0  ⚠ 路线被改，检查"
+fi
+[ -n "$A_LSPD" ] && echo "  LSPD_OK=1" || echo "  LSPD_OK=0"
+echo "  LSP_SO=$LSP_SO"
+echo "  UPTIME_INCREASED=1（内核没重启）"
+echo "  SOFT_DONE=1"
+echo "==== 完 ===="
+EOS
+  } > "$RUN" 2>/dev/null
+  [ -s "$RUN" ] || return 1
+  chmod 0644 "$RUN" 2>/dev/null
+  return 0
+}
+
+main() {
+  echo "==== 通用 LSP 模块生效 · MODE=$MODE ===="
+  date
+  echo "脚本目录: $SELF_DIR"
+  echo "日志目录: $LOGDIR"
+  echo "ROOT_KIND=$ROOT_KIND"
+
+  if [ "$ROOT_KIND" = none ]; then
+    echo "[FAIL] 拿不到 root。任选其一："
+    echo "  · 在 root shell 里跑本脚本（id -u = 0）"
+    echo "  · 装好 su 并授权 shell（Magisk/KSU/APatch 通用）"
+    echo "  · 设 LSP_ROOT_CMD='hu sh'（relay 类后端）或你自己的执行器"
+    echo "       例：LSP_ROOT_CMD='su -c sh' sh lsp_apply.txt probe"
+    echo "  本脚本不自带提权，也不碰任何保活进程。"
+    return 1
+  fi
+  echo "[OK] root 通道就绪（$ROOT_KIND）—— 不重跑提权、不碰 keeper"
+
+  case "$MODE" in
+    probe)  build_run 0 0 probe  0 || { echo "[FAIL] 生成失败"; return 1; } ;;
+    soft)   build_run 1 0 soft   1 || { echo "[FAIL] 生成失败"; return 1; } ;;
+    reboot) build_run 0 1 reboot 0 || { echo "[FAIL] 生成失败"; return 1; } ;;
+    *)      build_run 1 0 on     0 || { echo "[FAIL] 生成失败"; return 1; } ;;
+  esac
+  echo "[OK] root 侧脚本已生成（输出自落盘，终端被杀也不丢）"
+
+  as_root
+  rc=$?
+  echo "root_rc=$rc"
+  echo "== root 侧日志回放 =="
+  cat "$RUNLOG" 2>/dev/null
+  echo "== 回放完 =="
+
+  case "$rc" in
+    3)
+      echo
+      echo "== 转交：live 安装 + 模块未合并 =="
+      if [ -n "${LSP_UP_CMD:-}" ]; then
+        echo "  执行 LSP_UP_CMD: $LSP_UP_CMD"
+        sh -c "$LSP_UP_CMD"; echo "  up_rc=$?"
+      elif [ -f "$SELF_DIR/brq_apply.txt" ]; then
+        echo "  同目录发现 brq_apply.txt，调用它"
+        sh "$SELF_DIR/brq_apply.txt"; echo "  apply_rc=$?"
+      else
+        echo "[i] 没给重建入口。请设 LSP_UP_CMD 或把 brq_apply.txt 放同目录。"
+        echo "    soft / finish / --post-fs-data 都不重建 magiskd，模块永不合并。"
+      fi
+      ;;
+    4) echo "[i] live 安装已拦下 reboot（重启会全丢）" ;;
+    5) echo "[i] 正式安装且模块未合并 → 跑：sh $SELF_DIR/lsp_apply.txt reboot" ;;
+    6) echo "[i] 未检测到 LSPosed，本轮未动框架；确认装了就加 soft 参数" ;;
+    0) echo "[OK] 执行完成" ;;
+    *) echo "[WARN] 以日志判据段为准" ;;
+  esac
+
+  echo
+  echo "== ★ 脚本改不了、必须 UI 做 =="
+  echo "  LSPosed 管理器 → 模块 → 作用域：需要 framework 的模块（如 HMA）"
+  echo "  【必须勾『系统框架 / System Framework』】；只勾目标 App 不会起服务。"
+  echo "  然后强停该模块的管理器 App 再打开。"
+  echo "  · 若用 Zygisk Next：排除列表别放系统框架，别用 enforce 强模式"
+  echo "  · 若用 Magisk 内置 Zygisk：设置里保持 Zygisk 开启，别两套同时强开"
+  echo
+  echo "⚠ 本次 stop/start 会杀终端 App、屏黑一下属正常；等 40~90 秒重开。"
+  echo "  live 安装【绝对别长按电源强制重启】；正式安装才可用 reboot 分支。"
+  echo "  日志: $RUNLOG  /  $HOSTLOG"
+  echo "==== 完 ===="
+}
+
+main 2>&1 | tee "$HOSTLOG"

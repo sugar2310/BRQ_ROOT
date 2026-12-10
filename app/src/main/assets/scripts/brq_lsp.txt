@@ -1,0 +1,173 @@
+#!/system/bin/sh
+# =====================================================================
+# BRQ-AN00 · LSPosed 未生效诊断 / 管理器安装（Zygisk Next 路线专用）
+#
+#   sh /sdcard/Download/brq_lsp.txt            # 默认：只读诊断
+#   sh /sdcard/Download/brq_lsp.txt install    # 装模块自带的 manager.apk
+#
+# 诊断只读：不碰 zygote、不改 settings、不删模块、不 kill 进程。
+# /data/adb 只有 root 能读，内部经 hu sh 在 relay 侧执行。
+# 日志落 /data/local/tmp/（每步 sync，被杀也不丢）。
+# =====================================================================
+D=/data/local/tmp
+S=$D/brq_lsp_diag.sh
+I=$D/brq_lsp_install.sh
+LOG=$D/brq_lsp.log
+ILOG=$D/brq_lsp_install.log
+HU=/dev/.hagisk_dev/hu
+
+[ -x "$HU" ] || { echo "[FAIL] 找不到 hu —— live root 已丢（硬重启过？）"; exit 1; }
+
+# ---------------------------------------------------------------- install
+if [ "${1:-}" = "install" ]; then
+  cat > "$I" <<'INSTALL'
+#!/system/bin/sh
+exec > /data/local/tmp/brq_lsp_install.log 2>&1
+M=/data/adb/modules/zygisk_lsposed/manager.apk
+echo "==== 安装 LSPosed 管理器 $(date) ===="
+[ -f "$M" ] || { echo "[FAIL] 缺 $M"; exit 1; }
+echo "  源: $M ($(wc -c < "$M") bytes)"
+cp "$M" /data/local/tmp/lsp_manager.apk 2>&1
+chmod 644 /data/local/tmp/lsp_manager.apk 2>&1
+# 顺带放一份到 Download，命令行装不上时可手动点
+cp "$M" /sdcard/Download/LSPosed-manager.apk 2>&1
+chmod 644 /sdcard/Download/LSPosed-manager.apk 2>&1
+echo "---- pm install ----"
+pm install -r /data/local/tmp/lsp_manager.apk 2>&1
+echo "---- 含 lsp/posed 的包 ----"
+pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -20
+echo "---- 全部三方包（管理器可被隐藏成随机包名）----"
+pm list packages -3 2>/dev/null | head -80
+echo "---- 完成 ----"
+INSTALL
+  chmod 755 "$I" 2>/dev/null
+  : > "$ILOG"
+  "$HU" sh "$I" 2>&1 | tee -a "$ILOG"
+  sync 2>/dev/null
+  echo
+  echo "========== 装完做什么 =========="
+  echo "  1) 桌面/抽屉找 LSPosed 管理器图标（可能被隐藏 → 看上面『全部三方包』）"
+  echo "  2) 打开应显示『已激活』；再启用模块 + 勾选作用域 + 强停目标 App"
+  echo "  3) 仍提示未激活 → 强停/清管理器数据后重开，再跑 sh brq_lsp.txt 看 lspd/log"
+  echo "  4) 只有 lspd/log 明确报 framework 未加载，才跑 sh brq_magisk.txt soft"
+  echo "  ⛔ 别跑 zn / fix / full / finish；别开内置 Zygisk；别硬重启"
+  echo
+  echo "日志: $ILOG"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- diag
+cat > "$S" <<'DIAG'
+#!/system/bin/sh
+M=/debug_ramdisk/magisk
+echo "==== LSPosed 诊断 $(date) ===="
+echo
+echo "== Magisk / settings =="
+$M -v 2>&1
+echo -n "  magiskd : "; pidof magiskd 2>/dev/null || echo "(无)"
+$M --sqlite "SELECT key,value FROM settings WHERE key='zygisk'" 2>&1
+echo
+echo "== 固定 pidof（ZN 进程名不叫这些，只作参考）=="
+for p in zygisk_next zygiskd zygiskd64 lspd lsposed magiskd; do
+  v=$(pidof "$p" 2>/dev/null)
+  [ -n "$v" ] && echo "  $p : $v" || echo "  $p : (无)"
+done
+echo
+echo "== ★ ps 全表（ZN 真实进程名）=="
+ps -A 2>/dev/null | grep -Ei 'zn-|zygisk|lspd|lsposed|zygote|magiskd' | grep -v grep | head -60 || true
+_c=$(ps -A 2>/dev/null | grep -E 'zn-zygisk-companion.*zygisk_lsposed' | grep -v grep | head -1)
+[ -n "$_c" ] && echo "INJECTED_COMPANION=1" || echo "INJECTED_COMPANION=0"
+_n=$(ps -A 2>/dev/null | grep -E 'zn-nsdaemon' | grep -v grep | wc -l | tr -d ' ')
+echo "ZN_NSDAEMON=$_n"
+_lp=$(pidof lspd 2>/dev/null)
+[ -n "$_lp" ] && echo "LSPD_PID=$_lp" || echo "LSPD_PID=0"
+echo
+echo "== ★ LSPosed zygisk .so =="
+if ls /data/adb/modules/zygisk_lsposed/zygisk/*.so >/dev/null 2>&1; then echo "SO_PRESENT=1"; else echo "SO_PRESENT=0"; fi
+ls -l /data/adb/modules/zygisk_lsposed/zygisk/ 2>&1
+echo
+echo "== ★ 模块自带 APK（manager.apk 才是管理器，daemon.apk 是寄生 daemon）=="
+[ -f /data/adb/modules/zygisk_lsposed/manager.apk ] && echo "MANAGER_APK=/data/adb/modules/zygisk_lsposed/manager.apk" || echo "MANAGER_APK=none"
+[ -f /data/adb/modules/zygisk_lsposed/daemon.apk  ] && echo "DAEMON_APK=/data/adb/modules/zygisk_lsposed/daemon.apk"   || echo "DAEMON_APK=none"
+ls -l /data/adb/modules/zygisk_lsposed/*.apk 2>&1
+echo
+echo "== ★ 已安装的 LSPosed 管理器包 =="
+pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -20
+_pkg=$(pm list packages 2>/dev/null | grep -iE 'lsposed|lsp|posed|xposed' | head -1)
+echo "LSP_MANAGER_PKG=${_pkg:-none}"
+echo "-- 全部三方包（隐藏管理器会是随机包名）--"
+pm list packages -3 2>/dev/null | head -80
+echo
+echo "== 全部模块 disable 状态 =="
+for _m in /data/adb/modules/*; do
+  [ -d "$_m" ] || continue
+  echo "  ${_m##*/} : $([ -e "$_m/disable" ] && echo 禁用 || echo 启用)"
+done
+if [ -d /data/adb/modules/zn_magisk_compat ]; then
+  [ -e /data/adb/modules/zn_magisk_compat/disable ] && echo "COMPAT_DISABLED=1" || echo "COMPAT_DISABLED=0"
+else
+  echo "COMPAT_ABSENT=1"
+fi
+echo
+echo "== modules / modules_update =="
+echo "-- modules --";        ls /data/adb/modules/ 2>&1
+echo "-- modules_update --"; ls /data/adb/modules_update/ 2>&1
+echo
+echo "== ★ lspd 的 log / config 是【目录】，逐个文件 tail =="
+for d in /data/adb/lspd/log /data/adb/lspd/log.old /data/adb/lspd/config; do
+  echo "---- $d ----"
+  ls -l "$d" 2>&1 | head -20
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    echo "  == $f ($(wc -c < "$f") bytes) =="
+    tail -30 "$f" 2>&1
+  done
+done
+echo
+echo "== kernel uptime（递增=没硬重启）=="
+cut -d' ' -f1 /proc/uptime
+echo "== 诊断完 =="
+DIAG
+chmod 755 "$S" 2>/dev/null
+: > "$LOG"
+"$HU" sh "$S" 2>&1 | tee -a "$LOG"
+sync 2>/dev/null
+
+getval() { sed -n "s/^$1=//p" "$LOG" 2>/dev/null | head -1; }
+_inj=$(getval INJECTED_COMPANION); _ns=$(getval ZN_NSDAEMON)
+_so=$(getval SO_PRESENT); _lp=$(getval LSPD_PID)
+_pkg=$(getval LSP_MANAGER_PKG); _apk=$(getval MANAGER_APK)
+_compat=$(getval COMPAT_DISABLED)
+
+echo
+echo "========== 判读 =========="
+echo "  INJECTED_COMPANION=${_inj:-?}  ZN_NSDAEMON=${_ns:-?}  LSPD_PID=${_lp:-?}"
+echo "  SO_PRESENT=${_so:-?}  manager_pkg=${_pkg:-none}  compat=${_compat:-?}"
+echo "  manager_apk=${_apk:-none}"
+echo
+if [ "$_inj" = 1 ] && [ -n "$_lp" ] && [ "$_lp" != 0 ]; then
+  echo "  ★ 注入层完全成功：ZN 已为 zygisk_lsposed 起了 companion，lspd 在跑。"
+  echo "    ⛔ 别跑 zn / fix / full / finish / soft，别开内置 Zygisk。"
+  echo
+  if [ "$_pkg" = none ] || [ -z "$_pkg" ]; then
+    echo "  → 真缺口：LSPosed 管理器 APK 没装（pm 查不到包）。"
+    echo "     sh /sdcard/Download/brq_lsp.txt install"
+    echo "     装完开管理器，应显示『已激活』；再勾模块 + 作用域。"
+  else
+    echo "  → 管理器已装（${_pkg}）。若仍提示未激活："
+    echo "     强停/清管理器数据 → 重开；看上面 lspd/log 是否 framework loaded。"
+    echo "     管理器已激活但模块不生效 → 启用模块 + 勾选作用域 + 强停目标 App。"
+  fi
+  echo
+  echo "  仅当 lspd/log 明确报 framework 未加载，才: sh brq_magisk.txt soft"
+else
+  echo "  ⚠ 注入层未确认：看 ps 全表有没有 zn-nsdaemon / zn-zygisk-companion。"
+  echo "    无 companion 且 lspd=0 → 才跑 sh /sdcard/Download/brq_zygisk.txt zn"
+fi
+echo
+[ "$_so" = 0 ] && echo "  ⚠ SO_PRESENT=0 → 重刷 LSPosed 2.2.2 官方 zip，再 soft" || true
+[ "$_compat" = 0 ] && echo "  ⚠ zn_magisk_compat 被启用 → 禁用它再 soft" || true
+echo
+echo "  ⛔ 别点 Magisk『重新安装』、别硬重启、check/go 别碰、命令整条一行别拆"
+echo
+echo "完整日志: $LOG"

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BRQ Root Assist</string>
+    <string name="title">BRQ-RootAssist · V5b3 / Shizuku</string>
+    <string name="subtitle">④ 一键 = ①提权 + ②Magisk（模块自动加载）　|　③ 独立按键　|　长按复制命令</string>
+    <string name="status_init">正在读取状态…\n首次使用先点「部署载荷」，再点「连接 / 自检」。</string>
+
+    <string name="btn_connect">连接 / 自检</string>
+    <string name="btn_deploy">部署载荷</string>
+    <string name="btn_all">④ 一键：①提权 + ②Magisk</string>
+    <string name="btn_root">① 一键提权 V5b3</string>
+    <string name="btn_magisk">② 加载 Magisk</string>
+    <string name="btn_modules">③ 新刷入模块 / LSP 生效（独立）</string>
+    <string name="btn_status">只读状态</string>
+    <string name="btn_resume">续读日志</string>
+    <string name="btn_clear">清屏</string>
+
+    <string name="cb_svc">含系统服务重启（HMA 等需要 system_server 的模块必勾）</string>
+    <string name="cb_generic">额外跑通用 lsp_apply.txt（跨机型 / 模块未合并时）</string>
+
+    <string name="log_hint">日志（App 被 stop 杀掉后重开点「续读日志」）</string>
+    <string name="redline">⛔ 别长按电源强制重启 · 别点 Magisk「重新安装」· 别重载 SELinux 策略 · 已 root 别单独跑 check/go</string>
+</resources>

@@ -1,0 +1,249 @@
+#!/bin/sh
+# BRQ-AN00：让 LSPosed 模块（含 HMA「隐藏应用列表」）在 system_server 里真正生效
+#
+# 针对的现象：HMA 卡片显示「模块已激活 [3.8.3-520] / 系统服务未运行」。
+# 三层状态：LSPosed 框架已激活 ✅ / 模块已识别 ✅ / framework 里没注入 ❌。
+# 本脚本负责第三层：重启 zygote 让 ZN 的 ZL 重新枚举模块并注入 system_server。
+#
+# 决策（自动，不用你选）：
+#   modules_update 非空 → 模块还没合并 → 委托 brq_apply.txt 的完整 up（重建 magiskd）
+#   modules_update 空   → 只缺 framework 注入 → 受控 soft（stop → post-fs-data → start）
+# 全程保留 Zygisk Next 路线：绝不把 settings zygisk 写成 1。
+#
+# 用法（整条一行，别按回车拆成两行）：
+#   sh /sdcard/Download/brq_lspapply.txt            # 一键生效
+#   sh /sdcard/Download/brq_lspapply.txt probe      # 纯只读体检
+#   sh /sdcard/Download/brq_lspapply.txt soft       # 强制只重启 zygote
+#   sh /sdcard/Download/brq_lspapply.txt full       # 强制走 brq_apply.txt 完整重建
+#
+# 脚本改不了的两件事（必须 UI 做，见末尾提示）：
+#   1) LSPosed → 模块 → HMA → 作用域勾「系统框架」
+#   2) ZN WebUI 排除列表别放系统框架、保持 just_umount
+#
+# 红线：已有 root 不重跑 go；别硬重启；poison 别手动删；别单独跑 check/go。
+
+BASE=/sdcard/Download
+HU=/dev/.hagisk_dev/hu
+APPLY=$BASE/brq_apply.txt
+RUN=/data/local/tmp/brq_lspapply_run.sh
+MIRROR=$BASE/brq_logs/brq_lspapply.log
+TMPLOG=/data/local/tmp/brq_lspapply.log
+RUNLOG=$BASE/brq_logs/brq_lspapply_run.log   # relay 侧自落盘，终端被杀也不丢
+
+mkdir -p "$BASE/brq_logs" 2>/dev/null
+
+MODE=${1:-on}
+case "$MODE" in on|probe|soft|full) ;; *) echo "[FAIL] 未知参数: $MODE（只认 on/probe/soft/full）"; exit 1;; esac
+
+have_root() { "$HU" -c id 2>/dev/null | grep -q 'uid=0(root)'; }
+
+# ---------- 生成 relay 侧脚本 ----------
+# $1 DO_SOFT(1/0)  $2 TAG
+build_run() {
+  {
+    echo '#!/system/bin/sh'
+    echo "DO_SOFT=$1"
+    echo "TAG=$2"
+    echo "RUNLOG=$RUNLOG"
+    cat <<'EOS'
+# ★ 先重定向：stop 会杀终端 App，输出必须自己落盘，不能靠 host 侧 tee
+mkdir -p "$(dirname "$RUNLOG")" 2>/dev/null
+exec > "$RUNLOG" 2>&1
+MAGISK=/debug_ramdisk/magisk
+[ -x "$MAGISK" ] || MAGISK=/data/adb/magisk/magisk
+[ -x "$MAGISK" ] || MAGISK=magisk
+SVC="/data/adb/modules/zygisk_lsposed"
+
+echo "==== LSP 模块生效 TAG=$TAG ===="
+echo "TS=$(date '+%H:%M:%S')"
+
+echo "== ① BEFORE 只读状态 =="
+B_MAGISKD=$(pidof magiskd 2>/dev/null | awk '{print $1}')
+B_ZYGOTE=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+B_LSPD=$(pidof lspd 2>/dev/null | awk '{print $1}')
+B_UP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+B_ZYG=$("$MAGISK" --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | sed 's/[^0-9]//g' | tr -d '\n')
+B_BOOT=$(getprop sys.boot_completed 2>/dev/null)
+echo "  MAGISKD_PID=$B_MAGISKD"
+echo "  ZYGOTE_PID=$B_ZYGOTE"
+echo "  LSPD_PID=$B_LSPD"
+echo "  UPTIME=$B_UP"
+echo "  SETTINGS_ZYGISK=$B_ZYG   (0=ZN 路线，1=内置；本脚本不改它)"
+echo "  BOOT_COMPLETED=$B_BOOT"
+echo "  MAGISK_LIVE=$([ -f /debug_ramdisk/.magisk/live ] && echo 1 || echo 0)"
+echo "-- ZN companion（看是否挂了 zygisk_lsposed）--"
+ps -A 2>/dev/null | grep -E 'zn-daemon|zn-zygisk-companion|zn-nsdaemon' | grep -v grep | head -8
+echo "-- 模块目录 --"
+echo "  modules        : $(ls -A /data/adb/modules 2>/dev/null | tr '\n' ' ')"
+if [ -d /data/adb/modules_update ] && [ -n "$(ls -A /data/adb/modules_update 2>/dev/null)" ]; then
+  echo "  modules_update : $(ls -A /data/adb/modules_update 2>/dev/null | tr '\n' ' ')"
+  echo "  UPDATE_NONEMPTY=1"
+  UP_CNT=$(ls -A /data/adb/modules_update 2>/dev/null | wc -l)
+else
+  echo "  modules_update : (空/不存在)"
+  echo "  UPDATE_NONEMPTY=0"
+  UP_CNT=0
+fi
+echo "-- LSPosed 框架文件 --"
+if [ -f "$SVC/zygisk/arm64-v8a.so" ]; then echo "  LSP_SO=1 ($SVC/zygisk/arm64-v8a.so)"; else echo "  LSP_SO=0 ← 框架 .so 缺失"; fi
+echo "  LSPD_DIR=$(ls -A /data/adb/lspd 2>/dev/null | tr '\n' ' ')"
+echo "-- HMA（LSPosed 模块是 APK，不是 Magisk 模块）--"
+pm list packages 2>/dev/null | grep -iE 'hidemyapplist|hma' | head -5 || echo "  (未找到 HMA 包)"
+echo "-- 路由决策 --"
+if [ -z "$B_MAGISKD" ]; then
+  echo "  DECISION=ABORT_NO_MAGISKD  ← Magisk live 没在，先跑 brq_root_magisk.txt"
+  echo "  RC_HINT=2"
+  exit 2
+fi
+if [ "$UP_CNT" -gt 0 ]; then
+  echo "  DECISION=NEED_FULL  ← 模块没合并，soft/finish/full 都无效，必须完整 up"
+  echo "  RC_HINT=3"
+  [ "$DO_SOFT" = "1" ] || exit 0
+  exit 3
+fi
+echo "  DECISION=SOFT  ← 模块已合并，只缺 framework 重新注入"
+if [ "$DO_SOFT" != "1" ]; then
+  echo "  PROBE_ONLY=1（未改动）"
+  echo "==== 体检完 ===="
+  exit 0
+fi
+
+echo "== ② 受控 soft：重启 zygote（终端 App 会被杀，属正常）=="
+echo "   stop ..."
+stop 2>/dev/null
+sleep 2
+echo "   magisk --post-fs-data ..."
+"$MAGISK" --post-fs-data 2>/dev/null
+echo "   start ..."
+start 2>/dev/null
+i=0
+while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ $i -lt 45 ]; do
+  sleep 2; i=$((i+1))
+done
+echo "   BOOT_WAIT=$i/45"
+"$MAGISK" --service 2>/dev/null
+"$MAGISK" --boot-complete 2>/dev/null
+"$MAGISK" --sqlite "UPDATE settings SET value=0 WHERE key='bootloop'" 2>/dev/null
+# 等 lspd / companion 重新起来（最多 30s）
+j=0
+while [ $j -lt 15 ]; do
+  if [ -n "$(pidof lspd 2>/dev/null)" ]; then break; fi
+  sleep 2; j=$((j+1))
+done
+echo "   LSPD_WAIT=$j/15"
+
+echo "== ③ AFTER 判据 =="
+A_MAGISKD=$(pidof magiskd 2>/dev/null | awk '{print $1}')
+A_ZYGOTE=$(pidof zygote64 2>/dev/null | awk '{print $1}')
+A_LSPD=$(pidof lspd 2>/dev/null | awk '{print $1}')
+A_UP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+A_ZYG=$("$MAGISK" --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | sed 's/[^0-9]//g' | tr -d '\n')
+echo "  MAGISKD_PID=$A_MAGISKD  (soft 下应与 BEFORE 相同)"
+echo "  ZYGOTE_PID=$A_ZYGOTE   (★ 必须 ≠ BEFORE，才是 framework 重新注入)"
+echo "  LSPD_PID=$A_LSPD"
+echo "  UPTIME=$A_UP"
+echo "  SETTINGS_ZYGISK=$A_ZYG"
+if [ -n "$B_ZYGOTE" ] && [ -n "$A_ZYGOTE" ] && [ "$B_ZYGOTE" != "$A_ZYGOTE" ]; then echo "  ZYGOTE_CHANGED=1"; else echo "  ZYGOTE_CHANGED=0 ← 没换 zygote，注入没重建"; fi
+if [ -n "$B_MAGISKD" ] && [ "$B_MAGISKD" = "$A_MAGISKD" ]; then echo "  MAGISKD_SAME=1"; else echo "  MAGISKD_SAME=0"; fi
+if [ -z "$B_ZYG" ] || [ -z "$A_ZYG" ]; then
+  echo "  ZYGISK_UNCHANGED=-1  (sqlite 读数为空，不判路线；以 settings 全表为准)"
+elif [ "$B_ZYG" = "$A_ZYG" ]; then
+  echo "  ZYGISK_UNCHANGED=1  ★ ZN 路线保住"
+else
+  echo "  ZYGISK_UNCHANGED=0  ⚠ 路线被改了，检查"
+fi
+if [ -n "$A_LSPD" ]; then echo "  LSPD_OK=1"; else echo "  LSPD_OK=0"; fi
+if ps -A 2>/dev/null | grep -q 'zn-zygisk-companion.*zygisk_lsposed'; then echo "  COMPANION_LSP=1"; else echo "  COMPANION_LSP=0"; fi
+if [ -f "$SVC/zygisk/arm64-v8a.so" ]; then echo "  LSP_SO=1"; else echo "  LSP_SO=0"; fi
+echo "  UPTIME_INCREASED=1（内核没重启，live 还在）"
+echo "  SOFT_DONE=1"
+echo "==== 完 ===="
+EOS
+  } > "$RUN" 2>/dev/null
+  [ -s "$RUN" ] || return 1
+  chmod 0644 "$RUN" 2>/dev/null
+  return 0
+}
+
+main() {
+  echo "==== BRQ LSP 模块生效 · MODE=$MODE ===="
+  date
+  echo "目标：让 LSPosed 模块（含 HMA）注入 system_server，消掉『系统服务未运行』"
+  echo
+
+  if ! have_root; then
+    echo "[FAIL] 当前无 root（hu 不可用）—— 多半是自动重启后 live 全清了"
+    echo "       先跑：sh $BASE/brq_root_magisk.txt   （提权 + Magisk live）"
+    echo "       再跑本脚本。本脚本不会自动串提权：顺序错了会白停一次框架。"
+    return 1
+  fi
+  echo "[OK] 已有 root（hu 可用），跳过提权 —— 不碰 keeper"
+
+  if [ "$MODE" = full ]; then
+    echo "== 显式 full：直接委托 brq_apply.txt（重建 magiskd + 合并模块）=="
+    if [ -f "$APPLY" ]; then
+      sh "$APPLY"
+      echo "   apply_rc=$?"
+      echo "   然后强停 HMA 管理器再打开；作用域记得勾『系统框架』"
+      return 0
+    fi
+    echo "[FAIL] 缺 $APPLY"
+    return 1
+  fi
+
+  case "$MODE" in
+    probe) build_run 0 probe || { echo "[FAIL] 生成脚本失败"; return 1; } ;;
+    soft)  build_run 1 soft  || { echo "[FAIL] 生成脚本失败"; return 1; } ;;
+    *)     build_run 1 on    || { echo "[FAIL] 生成脚本失败"; return 1; } ;;
+  esac
+  echo "[OK] relay 侧脚本已生成，下面交给 hu 以 root 执行"
+
+  echo "== 以 root 执行（输出已由 relay 侧自落盘，终端被杀也不丢）=="
+  "$HU" sh "$RUN"
+  rc=$?
+  echo "hu_rc=$rc"
+  echo "== relay 侧日志回放 =="
+  cat "$RUNLOG" 2>/dev/null
+  echo "== 回放完 =="
+
+  if [ "$rc" = "3" ]; then
+    echo
+    echo "== 走完整 up（modules_update 非空 / 显式 full）=="
+    if [ -f "$APPLY" ]; then
+      echo "   调用 sh $APPLY"
+      sh "$APPLY"
+      echo "   apply_rc=$?"
+    else
+      echo "[FAIL] 缺 $APPLY —— 模块没合并时只有完整 up 才有效"
+      echo "       请把 brq_apply.txt 放到 $BASE/ 再跑"
+      return 1
+    fi
+  fi
+
+  case "$rc" in
+    0) echo "[OK] 执行完成" ;;
+    2) echo "[FAIL] Magisk live 没在 → sh $BASE/brq_root_magisk.txt 后重跑" ;;
+    3) echo "[i] 已转交完整 up 路线" ;;
+    *) echo "[WARN] hu 返回非 0，以日志里的判据段为准" ;;
+  esac
+
+  echo
+  echo "== ★ 脚本改不了、必须你在 UI 做的两步 =="
+  echo "  1) LSPosed 管理器 → 模块 → 隐藏应用列表 → 作用域【勾『系统框架 / System Framework』】"
+  echo "     （HMA 是 LSPosed 模块=APK，不在 /data/adb/modules；不勾框架永远『系统服务未运行』）"
+  echo "  2) ZN WebUI → 排除列表别放『Android 系统 / 系统框架』；模式保持 just_umount，别切 enforce"
+  echo "  然后【强停 HMA 管理器再打开】，卡片应不再显示『系统服务未运行』"
+  echo
+  echo "== 重开终端后的复核 =="
+  echo "  sh $BASE/brq_lspapply.txt probe"
+  echo "  sh $BASE/brq_lsp.txt"
+  echo
+  echo "⚠ 本次 stop/start 会杀终端 App、屏黑一下属正常；等 40~90 秒重开，"
+  echo "  绝对别长按电源强制重启（live root + Magisk 全清）。"
+  echo "  日志（host 侧）: $MIRROR"
+  echo "  日志（relay 侧，重开 App 后直接 cat 这份最全）: $RUNLOG"
+  echo "==== 完 ===="
+}
+
+main 2>&1 | tee "$MIRROR"
+cp "$MIRROR" "$TMPLOG" 2>/dev/null
